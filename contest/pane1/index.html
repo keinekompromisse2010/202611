@@ -1,0 +1,687 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>呼吸する群れ — Breathing Shoal</title>
+<style>
+  html,body{margin:0;height:100%;background:#03060e;overflow:hidden;cursor:none;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  canvas{display:block;position:fixed;inset:0;width:100vw;height:100vh;touch-action:none}
+  .ui{position:fixed;pointer-events:none;color:#cfe6ff;
+    font-family:"Hiragino Mincho ProN","Yu Mincho","Noto Serif JP",serif;letter-spacing:.12em}
+  #title{inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    transition:opacity 4s ease;text-shadow:0 0 24px rgba(120,200,255,.35)}
+  #title h1{margin:0;font-weight:300;font-size:clamp(28px,5vw,64px);letter-spacing:.5em;padding-left:.5em}
+  #title p{margin:.9em 0 0;font-size:clamp(11px,1.3vw,15px);opacity:.6;letter-spacing:.4em;
+    font-family:"Helvetica Neue",Arial,sans-serif;font-weight:200}
+  #hint{left:0;right:0;bottom:4.5vh;text-align:center;font-size:clamp(11px,1.15vw,14px);
+    opacity:0;transition:opacity 2.5s ease;color:#a9cbe8}
+  #hint span{margin:0 1.4em;white-space:nowrap;display:inline-block}
+  #hint b{font-weight:400;color:#ffe3a6}
+  #hud{left:20px;bottom:18px;font:11px/1.7 "SF Mono",Menlo,Consolas,monospace;letter-spacing:.08em;
+    color:#7fa6c6;opacity:0;transition:opacity .6s}
+  #hud .bar{display:inline-block;width:120px;height:3px;background:rgba(127,166,198,.2);
+    vertical-align:middle;margin-left:8px;position:relative;overflow:hidden}
+  #hud .bar i{position:absolute;left:0;top:0;bottom:0;background:#ffd88a;width:0}
+  @media (max-width:640px){#hint span{display:block;margin:.3em 0}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="title" class="ui">
+  <h1>呼吸する群れ</h1>
+  <p>BREATHING SHOAL</p>
+</div>
+<div id="hint" class="ui">
+  <span>素早く動く ― <b>散る</b></span>
+  <span>静かに留まる ― <b>集う</b></span>
+  <span>じっと待つ ― <b>鼓動が重なる</b></span>
+  <span>触れる ― <b>光の波</b></span>
+</div>
+<div id="hud" class="ui"></div>
+
+<script>
+(() => {
+'use strict';
+/* =========================================================
+   呼吸する群れ / Breathing Shoal
+   ・Boids（分離・整列・結合）による群れ
+   ・蔵本モデルによる発光リズムの「自発的同期」— 群れ全体が呼吸するように明滅する
+   ・観客の動きが「流れ場」を生み、群れは水のように押し流される
+   ・速い動き＝恐れ（散開・リズムの乱れ） / 静止＝好奇心（周回） / 待つ＝交感（鼓動の同調）
+   ・交感の後に動くと、溜めた光が一斉に弾ける
+   キー: F 全画面 / H 情報 / S 音 / R 撒き直し / G デモ訪問者
+   ========================================================= */
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d', { alpha: false });
+const $title = document.getElementById('title');
+const $hint = document.getElementById('hint');
+const $hud = document.getElementById('hud');
+
+const TAU = Math.PI * 2;
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const smooth = (a, b, v) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const rand = (a = 0, b = 1) => a + Math.random() * (b - a);
+const randn = () => { let u = 0, v = 0; while (!u) u = Math.random(); while (!v) v = Math.random(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * v); };
+
+/* ---------- 定数 ---------- */
+const MAXN = 4200;
+const R = 36;               // 近傍半径（グリッドセル）
+const R2 = R * R;
+const SEP2 = 16 * 16;       // 分離半径²
+const MAXNB = 14;           // 近傍の上限
+const ALIGN = 2.4, COH = 0.5, SEPK = 700;
+const KUR = 1.0;            // 位相結合の強さ
+const FC = 26;              // 流れ場セル
+const FLOWK = 2.4;
+const WANDER = 40;
+const BG = [3, 6, 14];
+
+/* ---------- 状態 ---------- */
+let W = 0, H = 0, DPR = 1, S = 1, N = 0;
+const px = new Float32Array(MAXN), py = new Float32Array(MAXN);
+const vx = new Float32Array(MAXN), vy = new Float32Array(MAXN);
+const th = new Float32Array(MAXN), om = new Float32Array(MAXN);
+const fl = new Float32Array(MAXN), sz = new Float32Array(MAXN);
+const grp = new Uint8Array(MAXN);
+const cellIdx = new Int32Array(MAXN), sorted = new Int32Array(MAXN);
+let cols, rows, cellStart, cursor;
+let fcols, frows, fu, fv, tu, tv;
+
+let sync = 0, meanFlash = 0, flashFrac = 0, energy = 0;
+let flashCX = 0, flashCY = 0;
+const rings = [];
+const dust = [];
+
+/* ---------- リサイズ ---------- */
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  S = clamp(Math.sqrt(W * H) / 1000, 0.55, 1.7);
+  cols = Math.ceil(W / R); rows = Math.ceil(H / R);
+  cellStart = new Int32Array(cols * rows + 1);
+  cursor = new Int32Array(cols * rows);
+  fcols = Math.ceil(W / FC) + 1; frows = Math.ceil(H / FC) + 1;
+  const fn = fcols * frows;
+  fu = new Float32Array(fn); fv = new Float32Array(fn);
+  tu = new Float32Array(fn); tv = new Float32Array(fn);
+  for (let i = 0; i < MAXN; i++) { px[i] = clamp(px[i], 1, W - 1); py[i] = clamp(py[i], 1, H - 1); }
+  ctx.fillStyle = `rgb(${BG})`; ctx.fillRect(0, 0, W, H);
+  makeColors();
+}
+
+/* ---------- 生成 ---------- */
+function seed() {
+  N = Math.round(clamp(W * H / 520, 900, 3400));
+  const k = 4 + (Math.random() * 3 | 0);
+  const centers = [];
+  for (let c = 0; c < k; c++) centers.push({ x: rand(.15, .85) * W, y: rand(.15, .85) * H, a: rand(0, TAU), g: c % 2 });
+  for (let i = 0; i < MAXN; i++) {
+    const c = centers[i % k];
+    px[i] = clamp(c.x + randn() * 70 * S, 2, W - 2);
+    py[i] = clamp(c.y + randn() * 70 * S, 2, H - 2);
+    const a = c.a + randn() * 0.4, sp = rand(30, 60) * S;
+    vx[i] = Math.cos(a) * sp; vy[i] = Math.sin(a) * sp;
+    th[i] = rand(0, TAU);
+    om[i] = TAU * (0.42 + randn() * 0.06);   // 固有の発光リズム（約0.4Hz＝呼吸の速さ）
+    sz[i] = Math.pow(Math.random(), 2.2);
+    grp[i] = Math.random() < 0.72 ? 0 : 1;
+  }
+  for (let i = 0; i < 160; i++) dust.push({ x: rand(0, W), y: rand(0, H), z: rand(.3, 1) });
+  dust.length = 160;
+}
+
+/* ---------- 空間グリッド ---------- */
+function buildGrid() {
+  cellStart.fill(0);
+  for (let i = 0; i < N; i++) {
+    const cx = clamp((px[i] / R) | 0, 0, cols - 1), cy = clamp((py[i] / R) | 0, 0, rows - 1);
+    const c = cy * cols + cx; cellIdx[i] = c; cellStart[c + 1]++;
+  }
+  const nc = cols * rows;
+  for (let c = 1; c <= nc; c++) cellStart[c] += cellStart[c - 1];
+  for (let c = 0; c < nc; c++) cursor[c] = cellStart[c];
+  for (let i = 0; i < N; i++) sorted[cursor[cellIdx[i]]++] = i;
+}
+
+/* ---------- 流れ場（観客の動きが水流になる） ---------- */
+function injectFlow(x, y, ux, uy, radius, amt) {
+  const r = Math.ceil(radius / FC), cx = Math.round(x / FC), cy = Math.round(y / FC);
+  const inv = 1 / (radius * radius * 0.35);
+  for (let j = cy - r; j <= cy + r; j++) {
+    if (j < 0 || j >= frows) continue;
+    for (let i = cx - r; i <= cx + r; i++) {
+      if (i < 0 || i >= fcols) continue;
+      const dx = i * FC - x, dy = j * FC - y;
+      const g = Math.exp(-(dx * dx + dy * dy) * inv) * amt;
+      if (g < 0.002) continue;
+      const k = j * fcols + i;
+      fu[k] += (ux - fu[k]) * g; fv[k] += (uy - fv[k]) * g;
+    }
+  }
+}
+function injectRadial(x, y, radius, strength) {
+  const r = Math.ceil(radius / FC), cx = Math.round(x / FC), cy = Math.round(y / FC);
+  for (let j = cy - r; j <= cy + r; j++) {
+    if (j < 0 || j >= frows) continue;
+    for (let i = cx - r; i <= cx + r; i++) {
+      if (i < 0 || i >= fcols) continue;
+      const dx = i * FC - x, dy = j * FC - y, d = Math.hypot(dx, dy) + 1;
+      if (d > radius) continue;
+      const k = j * fcols + i, g = (1 - d / radius) * strength;
+      fu[k] += dx / d * g; fv[k] += dy / d * g;
+    }
+  }
+}
+function stepFlow(dt) {
+  const decay = Math.pow(0.35, dt);  // 約1秒で1/3に減衰
+  for (let j = 0; j < frows; j++) {
+    const j0 = j > 0 ? j - 1 : j, j1 = j < frows - 1 ? j + 1 : j;
+    for (let i = 0; i < fcols; i++) {
+      const i0 = i > 0 ? i - 1 : i, i1 = i < fcols - 1 ? i + 1 : i;
+      const k = j * fcols + i;
+      const au = (fu[j * fcols + i0] + fu[j * fcols + i1] + fu[j0 * fcols + i] + fu[j1 * fcols + i]) * 0.25;
+      const av = (fv[j * fcols + i0] + fv[j * fcols + i1] + fv[j0 * fcols + i] + fv[j1 * fcols + i]) * 0.25;
+      tu[k] = (fu[k] * 0.55 + au * 0.45) * decay;
+      tv[k] = (fv[k] * 0.55 + av * 0.45) * decay;
+    }
+  }
+  let t = fu; fu = tu; tu = t; t = fv; fv = tv; tv = t;
+}
+const flowAt = (x, y) => clamp(Math.round(y / FC), 0, frows - 1) * fcols + clamp(Math.round(x / FC), 0, fcols - 1);
+
+/* ---------- 観客（ポインタ） ---------- */
+const pointers = new Map();
+let lastInput = -1e9, spinSign = 1;
+function makePointer(id, x, y, ghost = false) {
+  spinSign = -spinSign;
+  return { id, x, y, lx: x, ly: y, vx: 0, vy: 0, speed: 0, still: 0, fear: 0, cur: 0, com: 0,
+    ph: rand(0, TAU), r0: 90, alive: true, presence: 0, charged: false, spin: spinSign, ghost };
+}
+
+function burst(p) {
+  // 交感の後に動く：溜めた光が一斉に弾ける
+  const rad = 260 * S, r2 = rad * rad;
+  for (let i = 0; i < N; i++) {
+    const dx = px[i] - p.x, dy = py[i] - p.y, d2 = dx * dx + dy * dy;
+    if (d2 > r2) continue;
+    const d = Math.sqrt(d2) + 0.1, k = 1 - d / rad;
+    vx[i] += dx / d * 420 * S * k; vy[i] += dy / d * 420 * S * k;
+    th[i] = TAU - 0.05 - d / rad * 0.9;   // 中心から外へ、時間差で発光
+  }
+  injectRadial(p.x, p.y, rad * 1.2, 260 * S);
+  rings.push({ x: p.x, y: p.y, r: 0, v: 520 * S, max: Math.max(W, H) * 0.7, wave: true, a: 0.55 });
+  Sound.burst();
+}
+
+function updatePointer(p, dt) {
+  const rvx = (p.x - p.lx) / dt, rvy = (p.y - p.ly) / dt;
+  p.lx = p.x; p.ly = p.y;
+  const a = 1 - Math.exp(-dt * 10);
+  p.vx += (rvx - p.vx) * a; p.vy += (rvy - p.vy) * a;
+  p.speed = Math.hypot(p.vx, p.vy);
+  p.presence += ((p.alive ? 1 : 0) - p.presence) * (1 - Math.exp(-dt * (p.alive ? 3 : 1.5)));
+
+  if (p.speed < 40 * S) p.still += dt; else p.still = Math.max(0, p.still - dt * 5);
+  const fearT = p.alive ? clamp((p.speed - 220 * S) / (900 * S), 0, 1) : 0;
+  p.fear += (fearT - p.fear) * (1 - Math.exp(-dt * (fearT > p.fear ? 12 : 2.5)));
+  p.cur = smooth(0.35, 1.8, p.still) * p.presence;
+  p.com = smooth(3.0, 6.5, p.still) * p.presence;
+  if (p.com > 0.6) p.charged = true;
+  if (p.charged && p.speed > 260 * S) { p.charged = false; burst(p); }
+  if (p.com < 0.05 && p.still < 0.1) p.charged = false;
+  p.ph += dt * TAU * 0.8; if (p.ph > TAU) p.ph -= TAU;   // 観客の「鼓動」
+  p.r0 = (95 - 58 * p.com) * S;
+
+  if (p.alive && p.speed > 15) injectFlow(p.x, p.y, p.vx * 0.9, p.vy * 0.9, (70 + Math.min(p.speed, 1500) * 0.06) * S, 0.35);
+}
+
+/* デモ訪問者：誰もいない時間も作品が「生きて」見えるように */
+const ghost = { mode: 'drift', timer: 6, tx: 0, ty: 0, p: null };
+function updateGhost(dt, t) {
+  const want = t - lastInput > 12;
+  if (want && !ghost.p) {
+    ghost.p = makePointer('ghost', rand(.3, .7) * W, rand(.3, .7) * H, true);
+    ghost.tx = ghost.p.x; ghost.ty = ghost.p.y; ghost.mode = 'drift'; ghost.timer = rand(4, 7);
+    pointers.set('ghost', ghost.p);
+  }
+  if (!ghost.p) return;
+  const p = ghost.p;
+  if (!want) p.alive = false;
+  ghost.timer -= dt;
+  const dx = ghost.tx - p.x, dy = ghost.ty - p.y, d = Math.hypot(dx, dy);
+  let sp = 0;
+  if (ghost.mode === 'drift') {
+    sp = 110 * S;
+    if (d < 20) { ghost.tx = clamp(p.x + rand(-320, 320) * S, W * .12, W * .88); ghost.ty = clamp(p.y + rand(-240, 240) * S, H * .15, H * .85); }
+    if (ghost.timer < 0) { ghost.mode = 'still'; ghost.timer = rand(6.5, 10); }
+  } else if (ghost.mode === 'still') {
+    ghost.tx = p.x; ghost.ty = p.y;
+    p.x += Math.sin(t * 1.3) * 0.05; // わずかな揺らぎ
+    if (ghost.timer < 0) {
+      ghost.mode = 'dash'; ghost.timer = 0.9;
+      const a = rand(0, TAU); ghost.tx = clamp(p.x + Math.cos(a) * W * .45, W * .1, W * .9); ghost.ty = clamp(p.y + Math.sin(a) * H * .45, H * .1, H * .9);
+    }
+  } else {
+    sp = 1500 * S;
+    if (ghost.timer < 0 || d < 10) { ghost.mode = 'drift'; ghost.timer = rand(4, 8); }
+  }
+  if (d > 0.01 && sp > 0) { const m = Math.min(d, sp * dt); p.x += dx / d * m; p.y += dy / d * m; }
+}
+
+/* ---------- 入力 ---------- */
+function localXY(e) { return [e.clientX, e.clientY]; }
+cv.addEventListener('pointerdown', e => {
+  const [x, y] = localXY(e); lastInput = now;
+  let p = pointers.get(e.pointerId);
+  if (!p) { p = makePointer(e.pointerId, x, y); pointers.set(e.pointerId, p); }
+  p.alive = true; p.x = x; p.y = y;
+  rings.push({ x, y, r: 0, v: 340 * S, max: 520 * S, wave: true, a: 0.35 });
+  injectRadial(x, y, 140 * S, 90 * S);
+  Sound.unlock(); Sound.tap();
+  cv.setPointerCapture?.(e.pointerId);
+});
+cv.addEventListener('pointermove', e => {
+  const [x, y] = localXY(e); lastInput = now;
+  let p = pointers.get(e.pointerId);
+  if (!p) {
+    if (e.pointerType !== 'mouse') return;   // タッチは触れている間だけ存在
+    p = makePointer(e.pointerId, x, y); pointers.set(e.pointerId, p);
+  }
+  p.alive = true;
+  const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
+  if (evs && evs.length) { const l = evs[evs.length - 1]; p.x = l.clientX; p.y = l.clientY; } else { p.x = x; p.y = y; }
+});
+const endPointer = e => {
+  const p = pointers.get(e.pointerId);
+  if (p && e.pointerType !== 'mouse') p.alive = false;
+};
+cv.addEventListener('pointerup', endPointer);
+cv.addEventListener('pointercancel', endPointer);
+cv.addEventListener('pointerleave', e => { const p = pointers.get(e.pointerId); if (p) p.alive = false; });
+document.addEventListener('mouseleave', () => { for (const p of pointers.values()) if (!p.ghost) p.alive = false; });
+
+let hudOn = false;
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === 'f') { if (!document.fullscreenElement) document.documentElement.requestFullscreen?.(); else document.exitFullscreen?.(); }
+  else if (k === 'h') { hudOn = !hudOn; $hud.style.opacity = hudOn ? 1 : 0; }
+  else if (k === 's') { Sound.unlock(); Sound.toggle(); }
+  else if (k === 'r') { seed(); }
+  else if (k === 'g') { lastInput = lastInput > now - 12 ? -1e9 : now; }
+});
+addEventListener('resize', resize);
+
+/* ---------- 群れの更新 ---------- */
+const plist = [];
+function stepAgents(dt, t) {
+  buildGrid();
+  plist.length = 0;
+  for (const p of pointers.values()) {
+    if (p.presence < 0.01) continue;
+    const reach = (260 + 160 * p.cur) * S;
+    plist.push({ x: p.x, y: p.y, R: reach, R2: reach * reach, fr: (130 + Math.min(p.speed, 1500) * 0.12) * S,
+      fear: p.fear * p.presence, cur: p.cur, com: p.com, ph: p.ph, r0: p.r0, spin: p.spin });
+  }
+  const np = plist.length;
+  const minS = 24 * S, maxS = 70 * S;
+  const bt = t * 0.06, bA = 18 * S;
+  const fearK = 1500 * S, tang = 120 * S;
+  let sc = 0, ss = 0, fsum = 0, fcount = 0, fx = 0, fy = 0, esum = 0;
+
+  for (let i = 0; i < N; i++) {
+    const x = px[i], y = py[i];
+    let ux = vx[i], uy = vy[i];
+    let ax = 0, ay = 0, cnt = 0, alx = 0, aly = 0, cx = 0, cy = 0, sx = 0, sy = 0, ps = 0;
+    const thi = th[i];
+    const ci = cellIdx[i], gx = ci % cols, gy = (ci / cols) | 0;
+
+    outer:
+    for (let yy = gy - 1; yy <= gy + 1; yy++) {
+      if (yy < 0 || yy >= rows) continue;
+      for (let xx = gx - 1; xx <= gx + 1; xx++) {
+        if (xx < 0 || xx >= cols) continue;
+        const c = yy * cols + xx, e = cellStart[c + 1];
+        for (let k = cellStart[c]; k < e; k++) {
+          const j = sorted[k]; if (j === i) continue;
+          const dx = px[j] - x, dy = py[j] - y, d2 = dx * dx + dy * dy;
+          if (d2 > R2 || d2 < 1e-4) continue;
+          cnt++; alx += vx[j]; aly += vy[j]; cx += dx; cy += dy;
+          if (d2 < SEP2) { sx -= dx / d2; sy -= dy / d2; }
+          ps += Math.sin(th[j] - thi);
+          if (cnt >= MAXNB) break outer;
+        }
+      }
+    }
+    let dth = om[i];
+    if (cnt) {
+      const inv = 1 / cnt;
+      ax += (alx * inv - ux) * ALIGN; ay += (aly * inv - uy) * ALIGN;
+      ax += cx * inv * COH; ay += cy * inv * COH;
+      ax += sx * SEPK; ay += sy * SEPK;
+      dth += KUR * ps * inv;
+    }
+
+    // 流れ場 + ゆっくりうねる海流
+    const fi = flowAt(x, y), fux = fu[fi], fvy = fv[fi];
+    ax += fux * FLOWK; ay += fvy * FLOWK;
+    ax += Math.sin(y * 0.0042 / S + bt) * Math.cos(x * 0.0021 / S - bt * 0.7) * bA;
+    ay += Math.cos(x * 0.0037 / S - bt * 0.9) * Math.sin(y * 0.0029 / S + bt * 0.6) * bA;
+
+    // 観客
+    let boost = 0;
+    for (let q = 0; q < np; q++) {
+      const p = plist[q];
+      const dx = x - p.x, dy = y - p.y, d2 = dx * dx + dy * dy;
+      if (d2 > p.R2) continue;
+      const d = Math.sqrt(d2) + 0.01, nx = dx / d, ny = dy / d;
+      if (p.fear > 0.01 && d < p.fr) {
+        const k = 1 - d / p.fr;
+        ax += nx * p.fear * fearK * k; ay += ny * p.fear * fearK * k;
+        dth += (Math.random() - 0.5) * p.fear * k * 30;   // 驚きでリズムが乱れる
+        boost += p.fear * k * 90 * S;
+      }
+      if (p.cur > 0.01) {
+        const k = 1 - d / p.R;
+        const rad = clamp(p.r0 - d, -140 * S, 140 * S) * 2.2 * p.cur;
+        ax += nx * rad; ay += ny * rad;
+        const tg = tang * p.cur * (0.4 + k) * p.spin;
+        ax += -ny * tg; ay += nx * tg;
+        if (p.com > 0.01) dth += Math.sin(p.ph - thi) * p.com * 5 * (0.3 + k);  // 鼓動の同調
+      }
+    }
+
+    ax += (Math.random() - 0.5) * WANDER; ay += (Math.random() - 0.5) * WANDER;
+
+    // 壁際でやわらかく転回
+    const m = 70 * S;
+    if (x < m) ax += (m - x) * 4; else if (x > W - m) ax -= (x - (W - m)) * 4;
+    if (y < m) ay += (m - y) * 4; else if (y > H - m) ay -= (y - (H - m)) * 4;
+
+    ux += ax * dt; uy += ay * dt;
+    const sp = Math.hypot(ux, uy), fs = Math.hypot(fux, fvy);
+    const mx = maxS * (0.8 + 0.5 * sz[i]) + fs * 0.9 + boost;
+    if (sp > mx) { ux *= mx / sp; uy *= mx / sp; }
+    else if (sp < minS) { if (sp < 1e-3) { ux = minS; uy = 0; } else { ux *= minS / sp; uy *= minS / sp; } }
+    vx[i] = ux; vy[i] = uy;
+    let nxp = x + ux * dt, nyp = y + uy * dt;
+    if (nxp < 0) { nxp = 0; vx[i] = Math.abs(ux); } else if (nxp > W) { nxp = W; vx[i] = -Math.abs(ux); }
+    if (nyp < 0) { nyp = 0; vy[i] = Math.abs(uy); } else if (nyp > H) { nyp = H; vy[i] = -Math.abs(uy); }
+    px[i] = nxp; py[i] = nyp;
+
+    let ti = thi + dth * dt;
+    ti %= TAU; if (ti < 0) ti += TAU;
+    th[i] = ti;
+    const cs = Math.cos(ti);
+    const f = cs > 0 ? Math.pow(cs, 14) : 0;
+    fl[i] = f;
+    sc += cs; ss += Math.sin(ti);
+    fsum += f; if (f > 0.6) fcount++;
+    fx += x * f; fy += y * f;
+    esum += sp;
+  }
+
+  // 光の波：リングが通過した個体が発光する
+  for (const r of rings) {
+    if (!r.wave) continue;
+    const band = Math.max(7 * S, r.v * dt * 1.2);
+    const lo = (r.r - band) ** 2, hi = (r.r + band) ** 2;
+    for (let i = 0; i < N; i++) {
+      const dx = px[i] - r.x, dy = py[i] - r.y, d2 = dx * dx + dy * dy;
+      if (d2 > lo && d2 < hi && fl[i] < 0.3) th[i] = TAU - 0.22;
+    }
+  }
+
+  sync = Math.hypot(sc, ss) / N;
+  meanFlash = fsum / N;
+  const prevFrac = flashFrac;
+  flashFrac = fcount / N;
+  if (fsum > 1) { flashCX += (fx / fsum - flashCX) * 0.2; flashCY += (fy / fsum - flashCY) * 0.2; }
+  energy = esum / N / (maxS);
+  if (flashFrac > 0.18 && prevFrac <= 0.18) Sound.chime(flashFrac);
+}
+
+function stepDust(dt, t) {
+  for (const d of dust) {
+    const k = flowAt(d.x, d.y);
+    d.x += (fu[k] * 0.5 * d.z + Math.sin(t * 0.1 + d.y * 0.01) * 4 * d.z) * dt;
+    d.y += (fv[k] * 0.5 * d.z - 3 * d.z) * dt;
+    if (d.x < 0) d.x += W; if (d.x > W) d.x -= W;
+    if (d.y < 0) d.y += H; if (d.y > H) d.y -= H;
+  }
+}
+
+/* ---------- 描画 ---------- */
+const NB = 6;  // 発光段階
+let strokeCols = [], widths = [];
+const bucket = [], bcount = new Int32Array(NB * 2);
+for (let b = 0; b < NB * 2; b++) bucket.push(new Int32Array(MAXN));
+
+function makeColors() {
+  strokeCols = []; widths = [];
+  const base = [[60, 170, 205], [110, 120, 220]];      // 深い水色 / 菫
+  const hot = [255, 226, 160];                        // 発光：琥珀白
+  for (let g = 0; g < 2; g++) for (let b = 0; b < NB; b++) {
+    const t = b / (NB - 1), e = t * t;
+    const c = base[g].map((v, k) => Math.round(v + (hot[k] - v) * e));
+    const a = 0.42 + 0.58 * t;
+    strokeCols.push(`rgba(${c[0]},${c[1]},${c[2]},${a.toFixed(3)})`);
+    widths.push((1.15 + t * 1.1) * clamp(S, 0.8, 1.4));
+  }
+}
+
+const glow = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const g = c.getContext('2d'), gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, 'rgba(255,240,200,1)');
+  gr.addColorStop(0.18, 'rgba(255,210,140,.55)');
+  gr.addColorStop(0.5, 'rgba(255,170,90,.12)');
+  gr.addColorStop(1, 'rgba(255,150,80,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 64); return c;
+})();
+const softGlow = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d'), gr = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  gr.addColorStop(0, 'rgba(140,210,255,.9)');
+  gr.addColorStop(0.35, 'rgba(90,160,230,.25)');
+  gr.addColorStop(1, 'rgba(60,120,200,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 128, 128); return c;
+})();
+
+function render(dt, t) {
+  // 残像（水中の尾）
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = `rgba(${BG[0]},${BG[1]},${BG[2]},0.24)`;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.globalCompositeOperation = 'lighter';
+
+  // 群れの発光が部屋全体を照らす（呼吸）
+  if (meanFlash > 0.005) {
+    const rr = Math.max(W, H) * 0.75;
+    const g = ctx.createRadialGradient(flashCX, flashCY, 0, flashCX, flashCY, rr);
+    const a = Math.min(0.06, meanFlash * 0.12);
+    g.addColorStop(0, `rgba(255,190,120,${a})`);
+    g.addColorStop(0.4, `rgba(80,120,190,${a * 0.4})`);
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  }
+
+  // 浮遊する微粒子
+  ctx.fillStyle = 'rgba(150,190,230,0.22)';
+  ctx.beginPath();
+  for (const d of dust) { const s = d.z * 1.3; ctx.rect(d.x, d.y, s, s); }
+  ctx.fill();
+
+  // 個体：段階ごとにまとめて一括描画
+  bcount.fill(0);
+  for (let i = 0; i < N; i++) {
+    const b = grp[i] * NB + Math.min(NB - 1, (fl[i] * NB) | 0);
+    bucket[b][bcount[b]++] = i;
+  }
+  ctx.lineCap = 'round';
+  for (let b = 0; b < NB * 2; b++) {
+    const n = bcount[b]; if (!n) continue;
+    const arr = bucket[b];
+    ctx.strokeStyle = strokeCols[b]; ctx.lineWidth = widths[b];
+    ctx.beginPath();
+    for (let k = 0; k < n; k++) {
+      const i = arr[k];
+      const sp = Math.hypot(vx[i], vy[i]) + 1e-3;
+      const L = (4.5 + 5 * sz[i]) * S * (0.75 + Math.min(sp / (60 * S), 2.2) * 0.35);
+      const x = px[i], y = py[i];
+      ctx.moveTo(x, y); ctx.lineTo(x - vx[i] / sp * L, y - vy[i] / sp * L);
+    }
+    ctx.stroke();
+  }
+
+  // 発光の暈
+  for (let i = 0; i < N; i++) {
+    const f = fl[i]; if (f < 0.12) continue;
+    const r = (7 + 9 * sz[i]) * S * (0.6 + f * 0.6);
+    ctx.globalAlpha = f * 0.55;
+    ctx.drawImage(glow, px[i] - r, py[i] - r, r * 2, r * 2);
+  }
+  ctx.globalAlpha = 1;
+
+  // 波紋
+  for (let k = rings.length - 1; k >= 0; k--) {
+    const r = rings[k];
+    r.r += r.v * dt; r.v *= Math.pow(0.6, dt);
+    const life = 1 - r.r / r.max;
+    if (life <= 0 || r.v < 20) { rings.splice(k, 1); continue; }
+    ctx.strokeStyle = `rgba(170,215,255,${(r.a * life * life).toFixed(3)})`;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, TAU); ctx.stroke();
+  }
+
+  // 観客の気配
+  for (const p of pointers.values()) {
+    if (p.presence < 0.01) continue;
+    const pulse = Math.pow(Math.max(0, Math.cos(p.ph)), 6);
+    const base = 0.05 + 0.12 * p.cur;
+    const rr = (26 + 30 * p.cur + 40 * p.com * pulse) * S;
+    ctx.globalAlpha = p.presence * (base + 0.35 * p.com * pulse);
+    ctx.drawImage(softGlow, p.x - rr, p.y - rr, rr * 2, rr * 2);
+    if (p.cur > 0.05) {
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = `rgba(160,210,255,${(0.10 * p.cur * p.presence + 0.18 * p.com * pulse).toFixed(3)})`;
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r0 + pulse * 6 * S, 0, TAU); ctx.stroke();
+    }
+    ctx.globalAlpha = p.presence * 0.5;
+    ctx.fillStyle = 'rgba(200,230,255,1)';
+    ctx.beginPath(); ctx.arc(p.x, p.y, 1.6, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+/* ---------- 音（Sキーで有効化） ---------- */
+const Sound = (() => {
+  let ac = null, on = false, master, pad, padF, delay, fb;
+  const scale = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21];
+  function unlock() {
+    if (ac) { if (ac.state === 'suspended') ac.resume(); return; }
+    try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; }
+    master = ac.createGain(); master.gain.value = 0; master.connect(ac.destination);
+    delay = ac.createDelay(2); delay.delayTime.value = 0.42;
+    fb = ac.createGain(); fb.gain.value = 0.42;
+    const dl = ac.createBiquadFilter(); dl.type = 'lowpass'; dl.frequency.value = 2400;
+    delay.connect(dl); dl.connect(fb); fb.connect(delay); dl.connect(master);
+    padF = ac.createBiquadFilter(); padF.type = 'lowpass'; padF.frequency.value = 300; padF.Q.value = 2;
+    pad = ac.createGain(); pad.gain.value = 0.05;
+    padF.connect(pad); pad.connect(master);
+    [55, 82.4, 110.3, 164.8].forEach((f, k) => {
+      const o = ac.createOscillator(); o.type = k % 2 ? 'triangle' : 'sine';
+      o.frequency.value = f; o.detune.value = rand(-8, 8);
+      const g = ac.createGain(); g.gain.value = 0.25;
+      o.connect(g); g.connect(padF); o.start();
+    });
+  }
+  function toggle() {
+    if (!ac) return; on = !on;
+    master.gain.setTargetAtTime(on ? 0.9 : 0, ac.currentTime, 0.6);
+  }
+  function note(freq, gain, dur, type = 'sine') {
+    if (!ac || !on) return;
+    const t = ac.currentTime, o = ac.createOscillator(), g = ac.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(gain, t + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(master); g.connect(delay); o.start(t); o.stop(t + dur + 0.05);
+  }
+  const midi = m => 440 * Math.pow(2, (m - 69) / 12);
+  let lastChime = 0;
+  return {
+    unlock, toggle,
+    chime(frac) {
+      if (!ac || ac.currentTime - lastChime < 1.2) return; lastChime = ac.currentTime;
+      const root = 69 + scale[(Math.random() * 5) | 0];
+      note(midi(root), 0.05 + frac * 0.08, 3.5);
+      if (frac > 0.35) note(midi(root + 7), 0.04, 4);
+    },
+    tap() { note(midi(81 + scale[(Math.random() * scale.length) | 0]), 0.05, 1.6, 'triangle'); },
+    burst() { [0, 4, 7, 12].forEach((s, k) => setTimeout(() => note(midi(64 + s), 0.06, 3), k * 70)); },
+    update(e, s) { if (!ac || !on) return; padF.frequency.setTargetAtTime(220 + e * 900 + s * 700, ac.currentTime, 0.5); }
+  };
+})();
+
+/* ---------- ループ ---------- */
+let now = 0, last = performance.now(), fpsAvg = 60, perfT = 0, hudT = 0, startT = 0;
+let hintShown = false;
+function frame(ts) {
+  let dt = (ts - last) / 1000; last = ts;
+  if (dt > 0.1) dt = 0.1; if (dt <= 0) dt = 1 / 60;
+  now += dt;
+  fpsAvg += (1 / dt - fpsAvg) * 0.05;
+
+  updateGhost(dt, now);
+  for (const [id, p] of pointers) {
+    updatePointer(p, dt);
+    if (!p.alive && p.presence < 0.01) { pointers.delete(id); if (p.ghost) ghost.p = null; }
+  }
+  stepFlow(dt);
+  stepAgents(dt, now);
+  stepDust(dt, now);
+  render(dt, now);
+  Sound.update(energy, sync);
+
+  // 性能に応じて個体数を調整
+  perfT += dt;
+  if (perfT > 2.5 && now > 3) {
+    perfT = 0;
+    if (fpsAvg < 42 && N > 700) N = Math.round(N * 0.85);
+    else if (fpsAvg > 58 && N < Math.min(MAXN, W * H / 400)) N = Math.min(MAXN, N + 120);
+  }
+
+  // 演出テキスト
+  if (now > 6 && $title.style.opacity !== '0') $title.style.opacity = '0';
+  const idle = now - lastInput > 12;
+  const showHint = (now > 7 && now < 26) || (idle && (now % 60) > 40);
+  if (showHint !== hintShown) { hintShown = showHint; $hint.style.opacity = showHint ? 0.75 : 0; }
+
+  hudT += dt;
+  if (hudOn && hudT > 0.25) {
+    hudT = 0;
+    $hud.innerHTML =
+      `個体 ${N} · ${fpsAvg.toFixed(0)} fps · 観客 ${[...pointers.values()].filter(p => p.alive).length}${ghost.p ? '（デモ）' : ''}<br>` +
+      `同期率 r = ${sync.toFixed(2)}<span class="bar"><i style="width:${(sync * 100).toFixed(0)}%"></i></span><br>` +
+      `F 全画面 · S 音 · R 撒き直し · G デモ · H 情報`;
+  }
+  requestAnimationFrame(frame);
+}
+
+resize();
+seed();
+flashCX = W / 2; flashCY = H / 2;
+requestAnimationFrame(ts => { last = ts; requestAnimationFrame(frame); });
+})();
+</script>
+</body>
+</html>

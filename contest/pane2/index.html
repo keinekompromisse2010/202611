@@ -1,0 +1,764 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>MEMBRANE — 接触の連鎖</title>
+<style>
+  :root { --fg: rgba(220,230,255,.82); --dim: rgba(200,215,255,.42); }
+  html, body { margin: 0; height: 100%; background: #020306; overflow: hidden; }
+  body { font-family: "Helvetica Neue", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif; color: var(--fg); -webkit-user-select: none; user-select: none; touch-action: none; }
+  body.nocursor, body.nocursor * { cursor: none !important; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; touch-action: none; }
+  #ov { pointer-events: none; }
+  .hud { position: fixed; pointer-events: none; transition: opacity 2.4s ease; }
+  #title { left: 44px; top: 38px; letter-spacing: .02em; }
+  #title h1 { margin: 0; font-weight: 200; font-size: 30px; letter-spacing: .55em; }
+  #title p { margin: 10px 0 0; font-weight: 300; font-size: 13px; letter-spacing: .28em; color: var(--dim); }
+  #idle { left: 50%; bottom: 13vh; transform: translateX(-50%); text-align: center; font-weight: 200; font-size: 15px; letter-spacing: .5em; color: var(--dim); opacity: 0; white-space: nowrap; }
+  #idle span { display: block; margin-top: 8px; font-size: 11px; letter-spacing: .4em; opacity: .7; }
+  #keys { right: 40px; bottom: 30px; font-size: 10.5px; letter-spacing: .18em; color: rgba(200,215,255,.28); text-align: right; line-height: 1.9; font-weight: 300; }
+  #keys b { font-weight: 500; color: rgba(200,215,255,.45); }
+  #toast { left: 50%; top: 40px; transform: translateX(-50%); font-size: 11px; letter-spacing: .35em; color: var(--fg); opacity: 0; transition: opacity .5s ease; }
+  #fps { left: 12px; bottom: 10px; font: 11px ui-monospace, Menlo, monospace; color: #7f8; opacity: 0; transition: none; }
+  #err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; color: #9ab; font-size: 14px; letter-spacing: .1em; line-height: 2; }
+  @media (max-width: 640px) { #title { left: 20px; top: 22px; } #title h1 { font-size: 20px; letter-spacing: .4em; } #keys { display: none; } }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="ov"></canvas>
+
+<div id="title" class="hud">
+  <h1>MEMBRANE</h1>
+  <p>接触の連鎖 ─ a chain of contact</p>
+</div>
+<div id="idle" class="hud">ふれてください<span>TOUCH THE SURFACE</span></div>
+<div id="keys" class="hud">
+  <b>F</b> FULLSCREEN &nbsp; <b>M</b> SOUND &nbsp; <b>C</b> CAMERA &nbsp; <b>H</b> HIDE UI<br>
+  <b>N</b> NODES &nbsp; <b>R</b> RESET &nbsp; <b>D</b> FPS
+</div>
+<div id="toast" class="hud"></div>
+<div id="fps" class="hud"></div>
+<div id="err">この作品は WebGL2 対応ブラウザ (Chrome / Edge / Safari 最新版) が必要です。<br>WebGL2 with float render targets is required.</div>
+
+<script>
+(() => {
+'use strict';
+
+/* ==========================================================================
+   MEMBRANE — 接触の連鎖
+   ---------------------------------------------------------------------------
+   The surface is an *excitable medium* (Barkley model) layered over a *water
+   membrane* (damped wave equation).
+
+   - A touch excites the medium. The excitation travels outward as a front,
+     carrying the colour of the hand that started it.
+   - Behind each front the medium is refractory: it cannot fire again for a
+     moment, so fronts that meet annihilate — the seam where two colours touch
+     flashes white.
+   - The medium remembers. Places that fire too often grow tired and go dark,
+     then slowly recover. Invisible "stones" drift through it; fronts tear on
+     them and curl into spirals.
+   - Scattered nodes (neurons) listen. When a front reaches one, it fires:
+     it rings, shifts the colour downstream, and may send sparks along its
+     axons to distant nodes that start new waves of their own. Each node tires
+     too, so every avalanche eventually dies out — a chain reaction on the edge
+     of criticality.
+   ========================================================================== */
+
+const $ = id => document.getElementById(id);
+const glc = $('gl'), ovc = $('ov');
+const gl = glc.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false, premultipliedAlpha: false, powerPreference: 'high-performance' });
+if (!gl || !(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))) {
+  $('err').style.display = 'flex'; return;
+}
+const ctx = ovc.getContext('2d');
+
+/* ----------------------------- parameters ------------------------------ */
+const P = {
+  // Barkley excitable medium (grid units)
+  dt: 0.01, eps: 0.02, a: 0.75, b: 0.06, D: 11.0, gamma: 0.5, fatigue: 0.42, exciteSteps: 12,
+  // water membrane
+  waveSteps: 4, c2: 0.34, damp: 0.9945, couple: 0.0028,
+  memGain: 0.00105, memDecay: 0.00058, glowDecay: 0.9925,
+  normal: 3.2,
+  simScale: 2.4, simMaxW: 900,
+};
+const MAX_SPLATS = 16, MAX_NODES = 64;
+
+/* ------------------------------- shaders ------------------------------- */
+const VS = `#version 300 es
+in vec2 aPos; out vec2 vUv;
+void main(){ vUv = aPos*0.5+0.5; gl_Position = vec4(aPos,0.0,1.0); }`;
+
+const HEAD = `#version 300 es
+precision highp float;
+in vec2 vUv; out vec4 o;
+`;
+
+const COMMON = `
+float hash(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p, p+45.32); return fract(p.x*p.y); }
+float vnoise(vec2 p){
+  vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
+  return mix(mix(hash(i), hash(i+vec2(1,0)), f.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), f.x), f.y);
+}
+vec3 pal(float t){
+  const vec3 c0 = vec3(0.10,0.85,1.00);
+  const vec3 c1 = vec3(0.30,0.42,1.00);
+  const vec3 c2 = vec3(0.72,0.32,1.00);
+  const vec3 c3 = vec3(1.00,0.32,0.62);
+  const vec3 c4 = vec3(1.00,0.66,0.28);
+  const vec3 c5 = vec3(0.30,1.00,0.72);
+  t = fract(t)*6.0; float f = fract(t); f = f*f*(3.0-2.0*f); int i = int(t);
+  vec3 a = c5, b = c0;
+  if(i==0){a=c0;b=c1;} else if(i==1){a=c1;b=c2;} else if(i==2){a=c2;b=c3;}
+  else if(i==3){a=c3;b=c4;} else if(i==4){a=c4;b=c5;}
+  return mix(a,b,f);
+}
+vec3 hueCol(vec2 H){
+  float s = clamp(length(H), 0.0, 1.0);
+  if(s < 1e-3) return vec3(0.68,0.78,1.0);   // atan(0,0) is undefined on some GPUs
+  float h = atan(H.y, H.x)/6.2831853 + 0.5;
+  return mix(vec3(0.68,0.78,1.0), pal(h), s);
+}
+// emissive colour of the medium: bright crest at the leading edge, dim body, long afterglow
+vec3 emis(vec4 e, vec4 w){
+  float u = e.r, v = e.g;
+  vec3 base = hueCol(e.ba);
+  float crest = u*(1.0 - smoothstep(0.0, 0.55, v));
+  float body  = u*smoothstep(0.15, 0.7, v)*0.22;
+  float tail  = (1.0-u)*smoothstep(0.05, 0.6, v)*0.06;
+  float glow  = w.a;
+  vec3 c = base*(crest*1.15 + body + tail + glow*0.2 + w.b*0.035);
+  c += vec3(1.0)*pow(crest, 7.0)*0.4;
+  return c;
+}
+// white flash where fronts of different colour meet
+float seam(sampler2D E, vec2 uv, vec2 t){
+  vec4 a = texture(E, uv+vec2(t.x*2.0,0.0)), b = texture(E, uv-vec2(t.x*2.0,0.0));
+  vec4 c = texture(E, uv+vec2(0.0,t.y*2.0)), d = texture(E, uv-vec2(0.0,t.y*2.0));
+  float la = length(a.ba), lb = length(b.ba), lc = length(c.ba), ld = length(d.ba);
+  float sx = step(0.3, min(la,lb)) * (1.0 - dot(a.ba/max(la,1e-3), b.ba/max(lb,1e-3)));
+  float sy = step(0.3, min(lc,ld)) * (1.0 - dot(c.ba/max(lc,1e-3), d.ba/max(ld,1e-3)));
+  float act = max(max(a.r,b.r), max(c.r,d.r));
+  return clamp((sx+sy)*0.5, 0.0, 1.0) * act;
+}
+`;
+
+const SPLAT_UNI = `uniform int uN; uniform vec4 uS[${MAX_SPLATS}]; uniform vec4 uSH[${MAX_SPLATS}];`;
+
+// excitable medium step.  E = (u, v, hueX, hueY)
+const FS_EXCITE = HEAD + COMMON + SPLAT_UNI + `
+uniform sampler2D uE, uW;
+uniform vec2 uTex, uRes;
+uniform float uDt, uEps, uA, uB, uD, uGam, uFat, uTime;
+float land(vec2 p){
+  float n = vnoise(p/95.0 + vec2(uTime*0.011, -uTime*0.007))*0.65 + vnoise(p/38.0 - vec2(uTime*0.017, uTime*0.012))*0.35;
+  return smoothstep(0.64, 0.8, n)*0.55 + n*0.035;
+}
+void main(){
+  vec2 t = uTex;
+  vec4 c  = texture(uE, vUv);
+  vec4 n  = texture(uE, vUv+vec2(0.0,t.y));
+  vec4 s  = texture(uE, vUv-vec2(0.0,t.y));
+  vec4 e  = texture(uE, vUv+vec2(t.x,0.0));
+  vec4 w  = texture(uE, vUv-vec2(t.x,0.0));
+  vec4 ne = texture(uE, vUv+t);
+  vec4 sw = texture(uE, vUv-t);
+  vec4 nw = texture(uE, vUv+vec2(-t.x,t.y));
+  vec4 se = texture(uE, vUv+vec2(t.x,-t.y));
+  float lap = (4.0*(n.r+s.r+e.r+w.r) + (ne.r+nw.r+se.r+sw.r) - 20.0*c.r)/6.0;
+  float u = c.r, v = c.g; vec2 H = c.ba;
+  vec2 p = vUv*uRes;
+  float m = texture(uW, vUv).b;
+  float b = uB + uFat*m + land(p);
+  float th = (v + b)/uA;
+  float un = u + uDt*(u*(1.0-u)*(u-th)/uEps + uD*lap);
+  float vn = v + uDt*uGam*(u - v);
+  // colour is carried by the excitation into resting cells
+  vec2 num = n.r*n.ba + s.r*s.ba + e.r*e.ba + w.r*w.ba + 0.7*(ne.r*ne.ba + nw.r*nw.ba + se.r*se.ba + sw.r*sw.ba);
+  float den = n.r + s.r + e.r + w.r + 0.7*(ne.r + nw.r + se.r + sw.r);
+  if(den > 0.02){
+    float k = clamp(den*0.5, 0.0, 1.0)*(1.0 - smoothstep(0.15, 0.6, u));
+    H = mix(H, num/den, k*0.6);
+  }
+  for(int i=0;i<${MAX_SPLATS};i++){
+    if(i>=uN) break;
+    vec4 S = uS[i], SH = uSH[i];
+    vec2 d = p - S.xy*uRes;
+    float f = exp(-dot(d,d)/(S.z*S.z));
+    if(SH.z < 0.5){
+      if(S.w > 0.0){ un = max(un, min(1.0, f*S.w*1.3)); H = mix(H, SH.xy, smoothstep(0.04, 0.5, f)); }
+    } else if(SH.z < 1.5){
+      H = mix(H, SH.xy, f*0.9);
+    }
+  }
+  o = vec4(clamp(un,0.0,1.0), clamp(vn,0.0,1.0), H);
+}`;
+
+// water membrane step.  W = (h, hPrev, memory/fatigue, afterglow)
+const FS_WAVE = HEAD + SPLAT_UNI + `
+uniform sampler2D uW, uE;
+uniform vec2 uTex, uRes;
+uniform float uC2, uDamp, uCouple, uMemGain, uMemDecay, uGlowDecay;
+void main(){
+  vec2 t = uTex;
+  vec4 c = texture(uW, vUv);
+  float lap = texture(uW, vUv+vec2(0.0,t.y)).r + texture(uW, vUv-vec2(0.0,t.y)).r
+            + texture(uW, vUv+vec2(t.x,0.0)).r + texture(uW, vUv-vec2(t.x,0.0)).r - 4.0*c.r;
+  float h = (2.0*c.r - c.g + uC2*lap)*uDamp;
+  vec4 ex = texture(uE, vUv);
+  float crest = ex.r*(1.0 - smoothstep(0.0, 0.55, ex.g));
+  h += uCouple*crest;
+  float m = clamp(c.b*(1.0-uMemDecay) + uMemGain*ex.r, 0.0, 1.5);
+  float g = max(c.a*uGlowDecay, crest);
+  vec2 p = vUv*uRes;
+  for(int i=0;i<${MAX_SPLATS};i++){
+    if(i>=uN) break;
+    vec4 S = uS[i], SH = uSH[i];
+    vec2 d = p - S.xy*uRes;
+    h -= SH.w*exp(-dot(d,d)/(S.z*S.z*0.8));
+  }
+  o = vec4(clamp(h,-4.0,4.0), c.r, m, g);
+}`;
+
+const FS_NODES = HEAD + `
+uniform sampler2D uE; uniform vec2 uNodes[${MAX_NODES}]; uniform int uCount;
+void main(){
+  int i = int(gl_FragCoord.x);
+  if(i >= uCount){ o = vec4(0.0); return; }
+  vec4 e = texture(uE, uNodes[i]);
+  o = vec4(e.r, e.g, e.b*0.5+0.5, e.a*0.5+0.5);
+}`;
+
+const FS_EMIT = HEAD + COMMON + `
+uniform sampler2D uE, uW; uniform vec2 uSimTex;
+void main(){
+  vec4 e = texture(uE, vUv), w = texture(uW, vUv);
+  vec3 c = emis(e, w) + vec3(1.0,0.93,0.82)*seam(uE, vUv, uSimTex)*1.2;
+  o = vec4(c, 1.0);
+}`;
+
+const FS_BLUR = HEAD + `
+uniform sampler2D uT; uniform vec2 uDir;
+void main(){
+  vec3 c = texture(uT, vUv).rgb*0.2270;
+  c += (texture(uT, vUv+uDir*1.3846).rgb + texture(uT, vUv-uDir*1.3846).rgb)*0.3162;
+  c += (texture(uT, vUv+uDir*3.2308).rgb + texture(uT, vUv-uDir*3.2308).rgb)*0.0703;
+  o = vec4(c, 1.0);
+}`;
+
+const FS_COMPOSITE = HEAD + COMMON + `
+uniform sampler2D uE, uW, uB, uB2;
+uniform vec2 uSimTex, uRes;
+uniform float uTime, uNormal, uAspect, uCell, uFade;
+void main(){
+  vec2 uv = vUv, t = uSimTex;
+  float hC = texture(uW, uv).r;
+  float hL = texture(uW, uv-vec2(t.x,0.0)).r, hR = texture(uW, uv+vec2(t.x,0.0)).r;
+  float hD = texture(uW, uv-vec2(0.0,t.y)).r, hU = texture(uW, uv+vec2(0.0,t.y)).r;
+  vec2 g = vec2(hR-hL, hU-hD);
+  vec3 N = normalize(vec3(-g*uNormal, 1.0));
+  vec2 uvR = uv + N.xy*vec2(1.0/uAspect,1.0)*0.014;
+  vec4 e = texture(uE, uvR), w = texture(uW, uvR);
+  vec3 bl = texture(uB, uvR).rgb, bl2 = texture(uB2, uvR).rgb;
+  float caus = clamp(-(hL+hR+hU+hD-4.0*hC)*9.0, -1.0, 3.0);
+
+  vec2 q = uv-0.5; q.x *= uAspect;
+  vec3 col = vec3(0.005,0.007,0.014) + vec3(0.010,0.014,0.030)*max(0.0, 1.0-length(q)*1.2);
+
+  // the floor under the membrane: a fine hexagonal lattice, seen through the water
+  vec2 fp = uvR*uRes/uCell; fp.y /= 0.866;
+  float row = floor(fp.y); fp.x += mod(row, 2.0)*0.5;
+  vec2 gq = fract(fp)-0.5;
+  float dotv = smoothstep(0.12, 0.03, length(gq));
+  col += dotv*(vec3(0.30,0.38,0.62)*(0.045 + 0.22*max(caus,0.0)) + bl*0.9 + bl2*0.6);
+
+  col += emis(e, w);
+  col += vec3(1.0,0.93,0.82)*seam(uE, uvR, t)*0.9;
+  col += bl*0.75 + bl2*0.55;
+
+  // specular glints on the ripples, tinted by nearby light
+  vec3 L = normalize(vec3(-0.45, 0.55, 0.75));
+  vec3 Hh = normalize(L + vec3(0.0,0.0,1.0));
+  float sp = pow(max(dot(N, Hh), 0.0), 260.0);
+  col += sp*(vec3(0.55,0.65,0.85)*0.55 + (bl+bl2)*2.5);
+  col += (bl+bl2)*min(length(g)*uNormal, 1.0)*1.2;
+
+  col *= 1.0 - 0.55*dot(q,q);
+  col = 1.0 - exp(-col*1.2);
+  col *= uFade;
+  col += (hash(gl_FragCoord.xy + fract(uTime*7.31)*100.0) - 0.5)*(2.0/255.0);
+  o = vec4(col, 1.0);
+}`;
+
+/* ------------------------------ GL helpers ----------------------------- */
+function compile(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { console.error(gl.getShaderInfoLog(s), src); throw new Error('shader'); }
+  return s;
+}
+const vsObj = compile(gl.VERTEX_SHADER, VS);
+function program(fsSrc) {
+  const p = gl.createProgram();
+  gl.attachShader(p, vsObj); gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fsSrc));
+  gl.bindAttribLocation(p, 0, 'aPos'); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { console.error(gl.getProgramInfoLog(p)); throw new Error('link'); }
+  const cache = {};
+  return { p, u(name) { return name in cache ? cache[name] : (cache[name] = gl.getUniformLocation(p, name)); } };
+}
+const prog = {
+  excite: program(FS_EXCITE), wave: program(FS_WAVE), nodes: program(FS_NODES),
+  emit: program(FS_EMIT), blur: program(FS_BLUR), comp: program(FS_COMPOSITE),
+};
+const vbo = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+
+function makeTarget(w, h, float = true) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  if (float) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, float ? gl.LINEAR : gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, float ? gl.LINEAR : gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const f = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) { $('err').style.display = 'flex'; throw new Error('fbo'); }
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  return { t, f, w, h };
+}
+function freeTarget(T) { if (T) { gl.deleteTexture(T.t); gl.deleteFramebuffer(T.f); } }
+function pingpong(w, h) {
+  const o = { a: makeTarget(w, h), b: makeTarget(w, h), swap() { const x = o.a; o.a = o.b; o.b = x; } };
+  return o;
+}
+function bindTex(unit, T, loc) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, T.t); gl.uniform1i(loc, unit); }
+function draw(target, w, h) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.f : null);
+  gl.viewport(0, 0, w, h);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* -------------------------------- sizing ------------------------------- */
+let W = 0, H = 0, DPR = 1, simW = 0, simH = 0, E = null, Wt = null, B1 = null, B2 = null, B3 = null, B4 = null, NT = null;
+function resize() {
+  W = innerWidth; H = innerHeight;
+  DPR = Math.min(devicePixelRatio || 1, 2);
+  if (W * H * DPR * DPR > 3.8e6) DPR = Math.sqrt(3.8e6 / (W * H));
+  glc.width = Math.round(W * DPR); glc.height = Math.round(H * DPR);
+  ovc.width = Math.round(W * DPR); ovc.height = Math.round(H * DPR);
+  let sw = Math.round(W / P.simScale), sh = Math.round(H / P.simScale);
+  if (sw > P.simMaxW) { sh = Math.round(sh * P.simMaxW / sw); sw = P.simMaxW; }
+  const changed = sw !== simW || sh !== simH;
+  simW = Math.max(64, sw); simH = Math.max(64, sh);
+  if (changed || !E) {
+    [E && E.a, E && E.b, Wt && Wt.a, Wt && Wt.b, B1, B2, B3, B4].forEach(freeTarget);
+    E = pingpong(simW, simH); Wt = pingpong(simW, simH);
+    const bw = Math.max(32, simW >> 1), bh = Math.max(32, simH >> 1);
+    B1 = makeTarget(bw, bh); B2 = makeTarget(bw, bh);
+    B3 = makeTarget(Math.max(16, bw >> 1), Math.max(16, bh >> 1)); B4 = makeTarget(B3.w, B3.h);
+    if (!NT) NT = makeTarget(MAX_NODES, 1, false);
+  }
+  buildNodes();
+}
+
+/* -------------------------------- colour ------------------------------- */
+const PAL = [[0.10, 0.85, 1.00], [0.30, 0.42, 1.00], [0.72, 0.32, 1.00], [1.00, 0.32, 0.62], [1.00, 0.66, 0.28], [0.30, 1.00, 0.72]];
+function pal(h) {
+  h = (((h % 1) + 1) % 1) * 6; const i = Math.floor(h) % 6; let f = h - Math.floor(h); f = f * f * (3 - 2 * f);
+  const a = PAL[i], b = PAL[(i + 1) % 6];
+  return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+}
+const css = (c, a, k = 1) => `rgba(${Math.min(255, c[0] * 255 * k) | 0},${Math.min(255, c[1] * 255 * k) | 0},${Math.min(255, c[2] * 255 * k) | 0},${a})`;
+const hueVec = h => { const a = 2 * Math.PI * (h - 0.5); return [Math.cos(a), Math.sin(a)]; };
+const wrap = h => ((h % 1) + 1) % 1;
+let hueClock = Math.random();
+const freshHue = () => wrap(hueClock + (Math.random() - 0.5) * 0.28);
+
+/* -------------------------------- splats ------------------------------- */
+// x,y normalised (y up); r in sim cells; mode 0 excite, 1 recolour only, 2 water only
+const queue = [];
+function splat(x, y, r, strength, hue, mode, wave) { queue.push({ x, y, r, strength, hue, mode, wave }); }
+const uS = new Float32Array(MAX_SPLATS * 4), uSH = new Float32Array(MAX_SPLATS * 4);
+function packSplats() {
+  const n = Math.min(MAX_SPLATS, queue.length);
+  for (let i = 0; i < n; i++) {
+    const s = queue.shift(), hv = hueVec(s.hue);
+    uS.set([s.x, s.y, s.r, s.strength], i * 4);
+    uSH.set([hv[0], hv[1], s.mode, s.wave], i * 4);
+  }
+  return n;
+}
+
+/* --------------------------------- nodes ------------------------------- */
+let nodes = [], edges = [], sparks = [], rings = [], showNodes = true;
+const nodeUV = new Float32Array(MAX_NODES * 2);
+const SCALE = [0, 3, 5, 7, 10, 12, 15, 17, 19, 22, 24];
+function buildNodes() {
+  nodes = []; edges = []; sparks = [];
+  const minD = Math.max(110, Math.sqrt(W * H / 52)), margin = Math.min(W, H) * 0.05;
+  for (let tries = 0; tries < 6000 && nodes.length < MAX_NODES; tries++) {
+    const x = margin + Math.random() * (W - 2 * margin), y = margin + Math.random() * (H - 2 * margin);
+    if (nodes.every(n => (n.x - x) ** 2 + (n.y - y) ** 2 > minD * minD)) {
+      nodes.push({ x, y, hue: Math.random(), last: -10, energy: 1, shift: (Math.random() < 0.5 ? -1 : 1) * (0.05 + Math.random() * 0.07),
+        note: SCALE[Math.min(SCALE.length - 1, Math.floor((1 - y / H) * SCALE.length))], nb: [], flash: 0, phase: Math.random() * 6.28 });
+    }
+  }
+  const key = new Set();
+  nodes.forEach((n, i) => {
+    const order = nodes.map((m, j) => [j, (m.x - n.x) ** 2 + (m.y - n.y) ** 2]).filter(d => d[0] !== i).sort((a, b) => a[1] - b[1]).slice(0, 3);
+    order.forEach(([j]) => {
+      const k = i < j ? i + ':' + j : j + ':' + i;
+      if (!key.has(k)) { key.add(k); edges.push([Math.min(i, j), Math.max(i, j)]); nodes[i].nb.push(j); nodes[j].nb.push(i); }
+    });
+  });
+  nodes.forEach((n, i) => { nodeUV[i * 2] = n.x / W; nodeUV[i * 2 + 1] = 1 - n.y / H; });
+}
+const cellPx = () => W / simW; // css px per sim cell
+
+function fire(n, hue, viaSpark, now) {
+  if (now - n.last < 0.9 || n.energy < 0.22) return false;
+  n.last = now; n.flash = 1;
+  n.hue = wrap(hue + n.shift);
+  const nx = n.x / W, ny = 1 - n.y / H;
+  splat(nx, ny, 26, 0, n.hue, 1, 0);                              // recolour downstream
+  splat(nx, ny, 4.5, viaSpark ? 1 : 0, n.hue, 0, 0.55 * n.energy); // ring the water (and start a wave if a spark arrived)
+  rings.push({ x: n.x, y: n.y, t0: now, hue: n.hue, big: viaSpark ? 1.3 : 1, a: 0.35 + 0.65 * n.energy });
+  bell(noteFreq(n.note + 12), 0.05 + 0.07 * n.energy, (n.x / W) * 1.6 - 0.8, 1.6);
+  if (sparks.length < 40) {
+    for (const j of n.nb) {
+      if (Math.random() < 0.34 * n.energy) {
+        const m = nodes[j], d = Math.hypot(m.x - n.x, m.y - n.y);
+        sparks.push({ from: n, to: m, t0: now + Math.random() * 0.12, dur: d / 620, hue: n.hue });
+      }
+    }
+  }
+  n.energy = Math.max(0, n.energy - 0.3);
+  return true;
+}
+
+/* --------------------------------- sound ------------------------------- */
+let AC = null, master = null, soundOn = true, noteTimes = [];
+function initAudio() {
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    const comp = AC.createDynamicsCompressor(); comp.threshold.value = -18; comp.ratio.value = 4;
+    master = AC.createGain(); master.gain.value = soundOn ? 0.7 : 0;
+    const rev = AC.createConvolver(), len = AC.sampleRate * 3.2, buf = AC.createBuffer(2, len, AC.sampleRate);
+    for (let ch = 0; ch < 2; ch++) { const d = buf.getChannelData(ch); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.2); }
+    rev.buffer = buf;
+    const wet = AC.createGain(); wet.gain.value = 0.5;
+    master.connect(comp); master.connect(rev); rev.connect(wet); wet.connect(comp); comp.connect(AC.destination);
+  } catch (e) { AC = null; }
+}
+const noteFreq = semi => 196 * Math.pow(2, semi / 12);
+function bell(freq, vel, pan, len = 2.4) {
+  if (!AC || !soundOn || AC.state !== 'running') return;
+  const now = AC.currentTime;
+  noteTimes = noteTimes.filter(t => now - t < 0.25);
+  if (noteTimes.length > 4) return;
+  noteTimes.push(now);
+  const g = AC.createGain(), pn = AC.createStereoPanner ? AC.createStereoPanner() : null;
+  g.gain.setValueAtTime(0, now); g.gain.linearRampToValueAtTime(vel, now + 0.006); g.gain.exponentialRampToValueAtTime(0.0001, now + len);
+  if (pn) { pn.pan.value = Math.max(-1, Math.min(1, pan)); g.connect(pn); pn.connect(master); } else g.connect(master);
+  [[1, 1], [2.01, 0.28], [3.98, 0.09], [5.43, 0.05]].forEach(([r, a], k) => {
+    const o = AC.createOscillator(), og = AC.createGain();
+    o.type = 'sine'; o.frequency.value = freq * r; og.gain.value = a;
+    if (k > 0) { og.gain.setValueAtTime(a, now); og.gain.exponentialRampToValueAtTime(0.0001, now + len / (k + 1)); }
+    o.connect(og); og.connect(g); o.start(now); o.stop(now + len + 0.05);
+  });
+}
+function thump(x, y) {
+  if (!AC || !soundOn || AC.state !== 'running') return;
+  const now = AC.currentTime, o = AC.createOscillator(), g = AC.createGain();
+  o.type = 'sine'; o.frequency.setValueAtTime(140 + (1 - y) * 60, now); o.frequency.exponentialRampToValueAtTime(48, now + 0.5);
+  g.gain.setValueAtTime(0, now); g.gain.linearRampToValueAtTime(0.32, now + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, now + 0.9);
+  o.connect(g); g.connect(master); o.start(now); o.stop(now + 1);
+  bell(noteFreq(SCALE[Math.floor(x * 7) % SCALE.length]), 0.12, x * 1.6 - 0.8, 3.2);
+}
+
+/* -------------------------------- input -------------------------------- */
+let lastInput = -100, cursorTimer = 0;
+const pointers = new Map();
+const nowS = () => performance.now() / 1000;
+function touchAt(px, py, hue, power = 1) {
+  const x = px / W, y = 1 - py / H;
+  splat(x, y, 6, power, hue, 0, 1.5 * power);
+  rings.push({ x: px, y: py, t0: nowS(), hue, big: 2.2, a: 0.6 * power, touch: true });
+  thump(x, y);
+}
+function activity() {
+  lastInput = nowS();
+  document.body.classList.remove('nocursor');
+  clearTimeout(cursorTimer); cursorTimer = setTimeout(() => document.body.classList.add('nocursor'), 2500);
+}
+glc.addEventListener('pointerdown', e => {
+  e.preventDefault(); activity(); initAudio();
+  try { glc.setPointerCapture(e.pointerId); } catch (_) {}
+  const p = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, hue: freshHue(), down: true };
+  pointers.set(e.pointerId, p);
+  touchAt(p.x, p.y, p.hue, 1);
+});
+glc.addEventListener('pointermove', e => {
+  activity();
+  let p = pointers.get(e.pointerId);
+  if (!p) { p = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, hue: 0, down: false }; pointers.set(e.pointerId, p); }
+  p.x = e.clientX; p.y = e.clientY;
+  const d = Math.hypot(p.x - p.lx, p.y - p.ly);
+  if (p.down && d > 13) {
+    p.hue = wrap(p.hue + 0.006);
+    splat(p.x / W, 1 - p.y / H, 4.6, 0.95, p.hue, 0, 0.42);
+    p.lx = p.x; p.ly = p.y;
+  } else if (!p.down && d > 22) {
+    // hovering presence: the membrane feels you before you touch it
+    splat(p.x / W, 1 - p.y / H, 4, 0, 0, 2, Math.min(0.22, d * 0.004));
+    p.lx = p.x; p.ly = p.y;
+  }
+});
+const up = e => { const p = pointers.get(e.pointerId); if (!p) return; if (e.pointerType === 'mouse' && e.type !== 'pointerleave') p.down = false; else pointers.delete(e.pointerId); };
+glc.addEventListener('pointerup', up); glc.addEventListener('pointercancel', up); glc.addEventListener('pointerleave', up);
+glc.addEventListener('contextmenu', e => e.preventDefault());
+
+let hudHidden = false, showFps = false;
+function toast(msg) { const t = $('toast'); t.textContent = msg; t.style.opacity = 1; clearTimeout(toast.h); toast.h = setTimeout(() => t.style.opacity = 0, 1600); }
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === 'f') { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); }
+  else if (k === 'm') { initAudio(); soundOn = !soundOn; if (master) master.gain.value = soundOn ? 0.7 : 0; toast(soundOn ? 'SOUND ON' : 'SOUND OFF'); }
+  else if (k === 'h') { hudHidden = !hudHidden; ['title', 'keys'].forEach(id => $(id).style.opacity = hudHidden ? 0 : ''); }
+  else if (k === 'n') { showNodes = !showNodes; toast(showNodes ? 'NODES VISIBLE' : 'NODES HIDDEN'); }
+  else if (k === 'r') { [E.a, E.b, Wt.a, Wt.b].forEach(T => { gl.bindFramebuffer(gl.FRAMEBUFFER, T.f); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }); buildNodes(); rings = []; toast('RESET'); }
+  else if (k === 'd') { showFps = !showFps; $('fps').style.opacity = showFps ? 1 : 0; }
+  else if (k === 'c') { toggleCamera(); }
+});
+addEventListener('resize', () => { clearTimeout(resize.h); resize.h = setTimeout(resize, 150); });
+
+/* ------------------------ camera: audience motion ---------------------- */
+let cam = null;
+async function toggleCamera() {
+  if (cam) { cam.stream.getTracks().forEach(t => t.stop()); cam = null; toast('CAMERA OFF'); return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240, facingMode: 'user' }, audio: false });
+    const video = document.createElement('video'); video.muted = true; video.playsInline = true; video.srcObject = stream; await video.play();
+    const cw = 64, ch = 48, c = document.createElement('canvas'); c.width = cw; c.height = ch;
+    cam = { stream, video, c, cx: c.getContext('2d', { willReadFrequently: true }), cw, ch, prev: new Float32Array(cw * ch), cool: new Float32Array(cw * ch), primed: false, lastExcite: 0, hue: freshHue() };
+    initAudio(); toast('CAMERA ON — 動きが波紋になります');
+  } catch (err) { toast('CAMERA UNAVAILABLE'); }
+}
+function camStep(now) {
+  if (!cam || cam.video.readyState < 2) return;
+  const { cx, cw, ch, prev, cool } = cam;
+  cx.drawImage(cam.video, 0, 0, cw, ch);
+  const d = cx.getImageData(0, 0, cw, ch).data;
+  const hits = [];
+  for (let i = 0; i < cw * ch; i++) {
+    const l = d[i * 4] * 0.3 + d[i * 4 + 1] * 0.59 + d[i * 4 + 2] * 0.11;
+    const diff = Math.abs(l - prev[i]); prev[i] = l;
+    if (cam.primed && diff > 26 && now > cool[i]) hits.push([i, diff]);
+  }
+  cam.primed = true;
+  if (!hits.length) return;
+  activity();
+  hits.sort((a, b) => b[1] - a[1]);
+  let water = 0;
+  for (const [i, diff] of hits) {
+    const x = 1 - ((i % cw) + 0.5) / cw, y = 1 - (Math.floor(i / cw) + 0.5) / ch;
+    if (water < 6) { splat(x, y, 4, 0, 0, 2, Math.min(0.3, diff / 300)); water++; }
+    // suppress neighbourhood
+    const ix = i % cw, iy = Math.floor(i / cw);
+    for (let yy = Math.max(0, iy - 3); yy <= Math.min(ch - 1, iy + 3); yy++) for (let xx = Math.max(0, ix - 3); xx <= Math.min(cw - 1, ix + 3); xx++) cool[yy * cw + xx] = now + 0.35;
+    if (diff > 45 && now - cam.lastExcite > 0.28) {
+      cam.lastExcite = now; cam.hue = wrap(cam.hue + 0.03);
+      splat(x, y, 5, 0.9, cam.hue, 0, 0.6);
+      if (Math.random() < 0.4) bell(noteFreq(SCALE[Math.floor(y * SCALE.length) % SCALE.length]), 0.05, x * 1.6 - 0.8, 2);
+    }
+  }
+}
+
+/* --------------------- idle: ghost visitors keep it alive ------------- */
+let ghostNext = 2.2, ghostStroke = null;
+function ghostStep(now, dt) {
+  const idle = now - lastInput;
+  $('idle').style.opacity = (idle > 12 && !hudHidden) ? (0.55 + 0.35 * Math.sin(now * 1.3)) : 0;
+  $('title').style.opacity = hudHidden ? 0 : (idle > 12 || now < 9 ? 1 : 0.0);
+  if (idle < 9 && now > 6) return;
+  if (ghostStroke) {
+    const s = ghostStroke; s.t += dt;
+    const k = s.t / s.dur, x = s.x0 + (s.x1 - s.x0) * k + Math.sin(k * 6) * s.wob, y = s.y0 + (s.y1 - s.y0) * k + Math.cos(k * 5) * s.wob;
+    if (Math.hypot(x - s.lx, y - s.ly) > 14) { s.hue = wrap(s.hue + 0.006); splat(x / W, 1 - y / H, 4.6, 0.95, s.hue, 0, 0.42); s.lx = x; s.ly = y; }
+    if (k >= 1) ghostStroke = null;
+    return;
+  }
+  ghostNext -= dt;
+  if (ghostNext <= 0) {
+    ghostNext = 2.8 + Math.random() * 3.8;
+    const x = W * (0.12 + Math.random() * 0.76), y = H * (0.15 + Math.random() * 0.7);
+    if (Math.random() < 0.28) {
+      const a = Math.random() * 6.28, L = Math.min(W, H) * (0.2 + Math.random() * 0.25);
+      ghostStroke = { x0: x, y0: y, x1: x + Math.cos(a) * L, y1: y + Math.sin(a) * L, lx: -999, ly: -999, t: 0, dur: 0.9 + Math.random() * 0.6, hue: freshHue(), wob: 20 * Math.random() };
+      touchAt(x, y, ghostStroke.hue, 0.8);
+    } else touchAt(x, y, freshHue(), 0.85);
+  }
+}
+
+/* --------------------------------- frame ------------------------------- */
+const nodeBuf = new Uint8Array(MAX_NODES * 4);
+let last = performance.now() / 1000, simTime = Math.random() * 500, fpsAcc = 0, fpsN = 0, startFade = 0;
+
+function simulate() {
+  const nS = packSplats();
+  // excitable medium
+  let pr = prog.excite; gl.useProgram(pr.p);
+  gl.uniform2f(pr.u('uTex'), 1 / simW, 1 / simH); gl.uniform2f(pr.u('uRes'), simW, simH);
+  gl.uniform1f(pr.u('uDt'), P.dt); gl.uniform1f(pr.u('uEps'), P.eps); gl.uniform1f(pr.u('uA'), P.a); gl.uniform1f(pr.u('uB'), P.b);
+  gl.uniform1f(pr.u('uD'), P.D); gl.uniform1f(pr.u('uGam'), P.gamma); gl.uniform1f(pr.u('uFat'), P.fatigue); gl.uniform1f(pr.u('uTime'), simTime);
+  gl.uniform4fv(pr.u('uS'), uS); gl.uniform4fv(pr.u('uSH'), uSH);
+  for (let i = 0; i < P.exciteSteps; i++) {
+    gl.uniform1i(pr.u('uN'), i === 0 ? nS : 0);
+    bindTex(0, E.a, pr.u('uE')); bindTex(1, Wt.a, pr.u('uW'));
+    draw(E.b, simW, simH); E.swap();
+  }
+  // water membrane
+  pr = prog.wave; gl.useProgram(pr.p);
+  gl.uniform2f(pr.u('uTex'), 1 / simW, 1 / simH); gl.uniform2f(pr.u('uRes'), simW, simH);
+  gl.uniform1f(pr.u('uC2'), P.c2); gl.uniform1f(pr.u('uDamp'), P.damp); gl.uniform1f(pr.u('uCouple'), P.couple);
+  gl.uniform1f(pr.u('uMemGain'), P.memGain); gl.uniform1f(pr.u('uMemDecay'), P.memDecay); gl.uniform1f(pr.u('uGlowDecay'), P.glowDecay);
+  gl.uniform4fv(pr.u('uS'), uS); gl.uniform4fv(pr.u('uSH'), uSH);
+  for (let i = 0; i < P.waveSteps; i++) {
+    gl.uniform1i(pr.u('uN'), i === 0 ? nS : 0);
+    bindTex(0, Wt.a, pr.u('uW')); bindTex(1, E.a, pr.u('uE'));
+    draw(Wt.b, simW, simH); Wt.swap();
+  }
+}
+
+function readNodes(now) {
+  const pr = prog.nodes; gl.useProgram(pr.p);
+  bindTex(0, E.a, pr.u('uE'));
+  gl.uniform2fv(pr.u('uNodes'), nodeUV); gl.uniform1i(pr.u('uCount'), nodes.length);
+  draw(NT, MAX_NODES, 1);
+  gl.readPixels(0, 0, MAX_NODES, 1, gl.RGBA, gl.UNSIGNED_BYTE, nodeBuf);
+  for (let i = 0; i < nodes.length; i++) {
+    const u = nodeBuf[i * 4] / 255, v = nodeBuf[i * 4 + 1] / 255;
+    if (u > 0.5 && v < 0.35) {
+      const hx = nodeBuf[i * 4 + 2] / 127.5 - 1, hy = nodeBuf[i * 4 + 3] / 127.5 - 1;
+      const n = nodes[i], h = Math.hypot(hx, hy) > 0.25 ? Math.atan2(hy, hx) / (2 * Math.PI) + 0.5 : n.hue;
+      fire(n, h, false, now);
+    }
+  }
+}
+
+function render(now) {
+  // emissive → bloom (two widths)
+  let pr = prog.emit; gl.useProgram(pr.p);
+  bindTex(0, E.a, pr.u('uE')); bindTex(1, Wt.a, pr.u('uW')); gl.uniform2f(pr.u('uSimTex'), 1 / simW, 1 / simH);
+  draw(B1, B1.w, B1.h);
+  pr = prog.blur; gl.useProgram(pr.p);
+  const blur = (src, dst, dx, dy) => { bindTex(0, src, pr.u('uT')); gl.uniform2f(pr.u('uDir'), dx, dy); draw(dst, dst.w, dst.h); };
+  blur(B1, B2, 1 / B1.w, 0); blur(B2, B1, 0, 1 / B1.h);
+  blur(B1, B2, 2.2 / B1.w, 0); blur(B2, B1, 0, 2.2 / B1.h);
+  blur(B1, B3, 1.5 / B1.w, 0); blur(B3, B4, 0, 1.5 / B3.h);
+  blur(B4, B3, 2.5 / B3.w, 0); blur(B3, B4, 0, 2.5 / B3.h);
+  // composite
+  pr = prog.comp; gl.useProgram(pr.p);
+  bindTex(0, E.a, pr.u('uE')); bindTex(1, Wt.a, pr.u('uW')); bindTex(2, B1, pr.u('uB')); bindTex(3, B4, pr.u('uB2'));
+  gl.uniform2f(pr.u('uSimTex'), 1 / simW, 1 / simH); gl.uniform2f(pr.u('uRes'), glc.width, glc.height);
+  gl.uniform1f(pr.u('uTime'), now); gl.uniform1f(pr.u('uNormal'), P.normal); gl.uniform1f(pr.u('uAspect'), W / H);
+  gl.uniform1f(pr.u('uCell'), 22 * DPR); gl.uniform1f(pr.u('uFade'), startFade);
+  draw(null, glc.width, glc.height);
+}
+
+function overlay(now, dt) {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.globalCompositeOperation = 'lighter';
+  const fade = startFade;
+  // axons
+  if (showNodes) {
+    ctx.lineWidth = 0.6;
+    ctx.strokeStyle = `rgba(150,175,255,${0.045 * fade})`;
+    ctx.beginPath();
+    for (const [i, j] of edges) { ctx.moveTo(nodes[i].x, nodes[i].y); ctx.lineTo(nodes[j].x, nodes[j].y); }
+    ctx.stroke();
+  }
+  // sparks travelling along axons
+  for (let k = sparks.length - 1; k >= 0; k--) {
+    const s = sparks[k], p = (now - s.t0) / s.dur;
+    if (p < 0) continue;
+    if (p >= 1) {
+      sparks.splice(k, 1);
+      fire(s.to, s.hue, true, now);
+      continue;
+    }
+    const c = pal(s.hue), e = 1 - Math.pow(1 - p, 1.6);
+    const hx = s.from.x + (s.to.x - s.from.x) * e, hy = s.from.y + (s.to.y - s.from.y) * e;
+    const e0 = Math.max(0, e - 0.22), tx = s.from.x + (s.to.x - s.from.x) * e0, ty = s.from.y + (s.to.y - s.from.y) * e0;
+    const g = ctx.createLinearGradient(tx, ty, hx, hy);
+    g.addColorStop(0, css(c, 0)); g.addColorStop(1, css(c, 0.85, 1.1));
+    ctx.strokeStyle = g; ctx.lineWidth = 1.4; ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(hx, hy); ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.9)'; ctx.beginPath(); ctx.arc(hx, hy, 1.6, 0, 6.283); ctx.fill();
+    ctx.fillStyle = css(c, 0.18); ctx.beginPath(); ctx.arc(hx, hy, 6, 0, 6.283); ctx.fill();
+  }
+  // nodes
+  if (showNodes) for (const n of nodes) {
+    n.energy = Math.min(1, n.energy + dt * 0.055);
+    n.flash = Math.max(0, n.flash - dt * 1.6);
+    const c = pal(n.hue), breathe = 0.5 + 0.5 * Math.sin(now * 0.9 + n.phase);
+    const a = (0.18 + 0.22 * n.energy + 0.1 * breathe) * fade;
+    ctx.fillStyle = css(c, a * 0.6, 0.9); ctx.beginPath(); ctx.arc(n.x, n.y, 1.5 + n.flash * 2.5, 0, 6.283); ctx.fill();
+    ctx.strokeStyle = css(c, a * 0.35); ctx.lineWidth = 0.7; ctx.beginPath(); ctx.arc(n.x, n.y, 5 + 1.2 * breathe, 0, 6.283); ctx.stroke();
+    if (n.flash > 0) {
+      const g = ctx.createRadialGradient(n.x, n.y, 0, n.x, n.y, 28);
+      g.addColorStop(0, css(c, 0.5 * n.flash, 1.2)); g.addColorStop(1, css(c, 0));
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(n.x, n.y, 28, 0, 6.283); ctx.fill();
+    }
+  }
+  // rings
+  for (let k = rings.length - 1; k >= 0; k--) {
+    const r = rings[k], p = (now - r.t0) / (r.touch ? 1.6 : 1.1);
+    if (p >= 1) { rings.splice(k, 1); continue; }
+    const c = pal(r.hue), ease = 1 - Math.pow(1 - p, 3), rad = (r.touch ? 8 : 5) + ease * 70 * r.big;
+    ctx.strokeStyle = css(c, (1 - p) * (1 - p) * 0.7 * r.a, 1.1);
+    ctx.lineWidth = r.touch ? 1.6 * (1 - p) + 0.4 : 1.1;
+    ctx.beginPath(); ctx.arc(r.x, r.y, rad, 0, 6.283); ctx.stroke();
+    if (r.touch && p < 0.5) { ctx.strokeStyle = `rgba(255,255,255,${(0.5 - p) * 0.6})`; ctx.lineWidth = 0.8; ctx.beginPath(); ctx.arc(r.x, r.y, rad * 0.55, 0, 6.283); ctx.stroke(); }
+  }
+  // held contacts
+  for (const p of pointers.values()) if (p.down) {
+    const c = pal(p.hue);
+    ctx.strokeStyle = css(c, 0.35); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 14 + Math.sin(now * 6) * 2, 0, 6.283); ctx.stroke();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+function frame() {
+  const now = performance.now() / 1000;
+  const dt = Math.min(0.05, now - last); last = now;
+  simTime += dt; hueClock = wrap(hueClock + dt * 0.011);
+  startFade = Math.min(1, startFade + dt * 0.5);
+  ghostStep(now, dt);
+  if (cam && (frame.n = (frame.n || 0) + 1) % 2 === 0) camStep(now);
+  simulate();
+  readNodes(now);
+  render(now);
+  overlay(now, dt);
+  if (showFps) { fpsAcc += dt; fpsN++; if (fpsAcc > 0.5) { $('fps').textContent = `${(fpsN / fpsAcc).toFixed(0)} fps · sim ${simW}×${simH} · nodes ${nodes.length} · sparks ${sparks.length}`; fpsAcc = 0; fpsN = 0; } }
+  requestAnimationFrame(frame);
+}
+
+resize();
+activity(); lastInput = -100;
+document.body.classList.add('nocursor');
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

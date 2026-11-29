@@ -1,0 +1,767 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>LUMEN / UMBRA — 光と影の彫刻</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;cursor:crosshair;-webkit-user-select:none;user-select:none}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  .hud{position:fixed;pointer-events:none;color:rgba(236,229,216,.72);font-family:"Helvetica Neue",Helvetica,"Hiragino Sans","Hiragino Kaku Gothic ProN","Yu Gothic",sans-serif;font-weight:300;letter-spacing:.34em;transition:opacity 1.8s ease}
+  #title{top:34px;left:40px;font-size:10px;line-height:2.1}
+  #title b{display:block;font-weight:300;font-size:13px;letter-spacing:.62em;color:rgba(246,240,228,.9)}
+  #title i{font-style:normal;opacity:.55}
+  #form{right:40px;bottom:32px;text-align:right;font-size:10px;line-height:1.9}
+  #form .num{display:block;font-family:"Didot","Bodoni 72","Bodoni MT",Georgia,serif;font-size:30px;font-weight:400;letter-spacing:.12em;color:rgba(246,240,228,.85)}
+  #form .jp{font-size:12px;letter-spacing:.5em}
+  #form .en{opacity:.5}
+  #hint{left:50%;bottom:34px;transform:translateX(-50%);font-size:10px;text-align:center;line-height:2.1;opacity:0;white-space:nowrap}
+  #hint span{opacity:.5}
+  #meter{left:40px;bottom:36px;width:120px;height:1px;background:rgba(236,229,216,.12)}
+  #meter div{height:1px;width:0;background:rgba(246,236,214,.7)}
+  #err{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#bbb;font:14px sans-serif;letter-spacing:.2em}
+  body.hide .hud{opacity:0!important}
+  body.idle{cursor:none}
+  @media (max-width:640px){#title{top:20px;left:20px}#form{right:20px;bottom:20px}#meter{left:20px;bottom:24px;width:70px}#hint{bottom:86px;font-size:9px;letter-spacing:.2em}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="title" class="hud"><b>LUMEN / UMBRA</b>光と影の彫刻 <i>— a sculpture carved by light</i></div>
+<div id="form" class="hud"><span class="num">I</span><span class="jp">線織面</span><br><span class="en">RULED HYPERBOLOID</span></div>
+<div id="meter" class="hud"><div></div></div>
+<div id="hint" class="hud">動くと光が生まれ、光が空間を彫る ・ タップで次のかたちへ<br><span>move to cast light &amp; carve — tap to transform — [F] fullscreen [H] hide</span></div>
+<div id="err">WebGL2 is required.</div>
+<script>
+(() => {
+'use strict';
+// =====================================================================
+//  LUMEN / UMBRA — 光と影の彫刻
+//  観客の位置が「光源」になり、同時に「鑿(のみ)」になる。
+//  光は線と粒子でできた彫刻を照らし、床と壁に影を落とし、
+//  その動きの速さで彫刻を削り、削られた跡はゆっくりと癒えていく。
+// =====================================================================
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', {antialias:false, alpha:false, depth:false, stencil:false, powerPreference:'high-performance'});
+if (!gl) { document.getElementById('err').style.display = 'flex'; return; }
+const hasFloat = !!gl.getExtension('EXT_color_buffer_float');
+
+// ---------------------------------------------------------------- constants
+const M = 160, K = 200, N = M * K;           // strands × points per strand
+const FLOOR_Y = -1.75, WALL_Z = -2.8;
+const MORPH_DUR = 5.2, AUTO_MORPH = 21;
+const TAU = Math.PI * 2;
+const PALETTE = [[1.0,0.84,0.62],[0.58,0.77,1.0],[1.0,0.58,0.70],[0.60,1.0,0.86],[0.84,0.74,1.0]];
+const GHOST_COL = [0.86,0.88,1.0];
+
+// ---------------------------------------------------------------- GL helpers
+function compile(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) + '\n' + src);
+  return s;
+}
+function program(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const info = gl.getActiveUniform(p, i); u[info.name.replace('[0]', '')] = gl.getUniformLocation(p, info.name); }
+  return {p, u: new Proxy(u, {get: (t, k) => (k in t ? t[k] : null)})};
+}
+
+const HEAD = '#version 300 es\nprecision highp float;\n';
+const LIGHTS = 'uniform vec4 uL[4]; uniform vec3 uLC[4]; uniform int uNL;\n';
+
+// --- sculpture: points & lines (shared)
+const PART_VS = HEAD + LIGHTS + `
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNor;
+layout(location=2) in float aEn;
+uniform mat4 uVP; uniform vec3 uCam; uniform float uPx; uniform float uMode;
+out vec3 vCol;
+void main(){
+  vec4 cp = uVP*vec4(aPos,1.);
+  gl_Position = cp;
+  vec3 n = aNor/max(length(aNor),1e-4);
+  vec3 V = normalize(uCam-aPos);
+  vec3 col = vec3(0.010,0.014,0.024) + vec3(.02,.024,.032)*max(aNor.y/max(length(aNor),1e-4),0.);
+  float tot = 0.;
+  for(int i=0;i<4;i++){
+    if(i>=uNL) break;
+    vec3 L = uL[i].xyz-aPos; float d2 = dot(L,L); vec3 l = L*inversesqrt(d2);
+    float ndl = dot(n,l);
+    float diff = max(ndl,0.) + 0.16*max(-ndl,0.);
+    float att = uL[i].w/(1.+d2*0.55);
+    float spec = pow(max(dot(n,normalize(l+V)),0.),30.);
+    float c = (diff*0.85 + spec*1.5)*att*.42;
+    col += uLC[i]*c; tot += c;
+  }
+  col += vec3(1.,.58,.28)*aEn*.9 + vec3(1.,.95,.9)*aEn*aEn*1.1;
+  float fog = mix(1.,.38,smoothstep(4.6,8.2,cp.w));
+  if(uMode<.5){
+    float b = clamp(tot*1.2+aEn,0.,2.);
+    gl_PointSize = clamp(uPx*(2.1+3.4*b)*(6.4/cp.w),1.,64.);
+    vCol = col*fog;
+  } else {
+    vCol = col*fog*.34;
+  }
+}`;
+const PART_FS = HEAD + `
+in vec3 vCol; uniform float uMode; out vec4 o;
+void main(){
+  float a = 1.;
+  if(uMode<.5){ vec2 q = gl_PointCoord*2.-1.; float r = dot(q,q); if(r>1.) discard; a = exp(-r*3.6); }
+  o = vec4(vCol*a,1.);
+}`;
+
+// --- projected shadows on floor & wall
+const SHADOW_VS = HEAD + `
+layout(location=0) in vec3 aPos;
+uniform mat4 uVP; uniform vec4 uLight; uniform vec4 uPlane; uniform float uPx;
+out vec3 vS; out float vA; out float vInv;
+void main(){
+  vec3 L = uLight.xyz; vec3 dir = aPos-L;
+  float den = dot(uPlane.xyz,dir);
+  float t = (uPlane.w-dot(uPlane.xyz,L))/den;
+  if(den>-1e-4 || t<1.){ vInv=1.; vA=0.; vS=aPos; gl_Position=uVP*vec4(aPos,1.); gl_PointSize=1.; return; }
+  vInv = 0.;
+  vec3 S = L+dir*t; vS = S;
+  vec4 cp = uVP*vec4(S,1.);
+  gl_Position = cp;
+  vec3 LS = L-S; float d2 = dot(LS,LS);
+  float ndl = max(dot(uPlane.xyz,LS*inversesqrt(d2)),0.);
+  float att = uLight.w/(1.+d2*0.18);
+  float soft = 1./(1.+(t-1.)*0.9);
+  vA = clamp(att*ndl,0.,1.)*soft;
+  gl_PointSize = clamp(uPx*(2.+3.*t)*(6.4/cp.w),1.,48.);
+}`;
+const SHADOW_FS = HEAD + `
+in vec3 vS; in float vA; in float vInv;
+uniform float uAlpha; uniform float uFloorY; uniform float uWallZ; uniform float uIsPoint;
+out vec4 o;
+void main(){
+  if(vInv>0.0001) discard;
+  if(vS.y<uFloorY-0.01 || vS.z<uWallZ-0.01 || abs(vS.x)>14.) discard;
+  float a = vA*uAlpha;
+  if(uIsPoint>.5){ vec2 q=gl_PointCoord*2.-1.; float r=dot(q,q); if(r>1.) discard; a*=exp(-r*2.5); }
+  o = vec4(0.,0.,0.,a);
+}`;
+
+// --- room (floor + wall)
+const ROOM_VS = HEAD + `
+layout(location=0) in vec3 aPos; uniform mat4 uVP; out vec3 vP;
+void main(){ vP=aPos; gl_Position=uVP*vec4(aPos,1.); }`;
+const ROOM_FS = HEAD + LIGHTS + `
+in vec3 vP; out vec4 o;
+uniform vec3 uN; uniform vec3 uCam; uniform float uFloorY; uniform float uWallZ;
+float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+float grid(vec2 g){ vec2 w=fwidth(g); vec2 f=abs(fract(g+.5)-.5)/max(w,vec2(1e-4)); return 1.-clamp(min(f.x,f.y),0.,1.); }
+void main(){
+  vec3 lit = vec3(0.);
+  for(int i=0;i<4;i++){
+    if(i>=uNL) break;
+    vec3 L = uL[i].xyz-vP; float d2 = dot(L,L);
+    float ndl = max(dot(uN,L*inversesqrt(d2)),0.);
+    lit += uLC[i]*uL[i].w*ndl/(1.+d2*0.18);
+  }
+  vec2 g = uN.y>.5 ? vP.xz : vP.xy;
+  float minor = grid(g*2.), major = grid(g*.5);
+  float n = hash(floor(g*90.))*.025;
+  float alb = .13 + n + minor*.035 + major*.11;
+  float seam = uN.y>.5 ? vP.z-uWallZ : vP.y-uFloorY;
+  float ao = .45+.55*smoothstep(0.,1.4,seam);
+  float fade = smoothstep(17.,5.,length(vP-uCam));
+  o = vec4((lit*alb*ao + vec3(.0025,.003,.005))*fade,1.);
+}`;
+
+// --- floating dust that only shows inside light
+const DUST_VS = HEAD + LIGHTS + `
+layout(location=0) in vec4 aD;
+uniform mat4 uVP; uniform float uTime; uniform float uPx; uniform float uFloorY;
+out vec3 vCol;
+void main(){
+  vec3 p = aD.xyz; float h = aD.w;
+  p += vec3(sin(uTime*.07+h*40.), sin(uTime*.05+h*17.)*.5, cos(uTime*.06+h*29.))*.35;
+  p.y = uFloorY + mod(p.y-uFloorY+uTime*.03*(.4+h), 5.2);
+  vec3 col = vec3(0.);
+  for(int i=0;i<4;i++){ if(i>=uNL) break; vec3 L=uL[i].xyz-p; float d2=dot(L,L); col += uLC[i]*uL[i].w/(1.+d2*2.2); }
+  vec4 cp = uVP*vec4(p,1.);
+  gl_Position = cp;
+  gl_PointSize = clamp(uPx*(1.2+2.2*h)*(6.4/cp.w),1.,24.);
+  vCol = col*.22*(.35+h)*(.6+.4*sin(uTime*1.7+h*90.));
+}`;
+
+// --- light sources (glowing cores)
+const SPRITE_VS = HEAD + `
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aCol; layout(location=2) in float aSize;
+uniform mat4 uVP; uniform float uPx; uniform float uMax;
+out vec3 vCol;
+void main(){ vec4 cp=uVP*vec4(aPos,1.); gl_Position=cp; gl_PointSize=min(uMax,uPx*aSize*(6.4/cp.w)); vCol=aCol; }`;
+const SPRITE_FS = HEAD + `
+in vec3 vCol; out vec4 o;
+void main(){ vec2 q=gl_PointCoord*2.-1.; float r=dot(q,q); if(r>1.) discard;
+  float a = exp(-r*40.)*4. + exp(-r*9.)*.5 + exp(-r*2.5)*.08;
+  o = vec4(vCol*a,1.); }`;
+
+// --- post
+const FS_VS = HEAD + `
+out vec2 vUv;
+void main(){ vec2 p=vec2(float((gl_VertexID<<1)&2), float(gl_VertexID&2)); vUv=p; gl_Position=vec4(p*2.-1.,0.,1.); }`;
+const PRE_FS = HEAD + `
+in vec2 vUv; uniform sampler2D uTex; uniform vec2 uTexel; uniform float uTh; out vec4 o;
+void main(){
+  vec3 c = (texture(uTex,vUv+uTexel*vec2(-1.,-1.)).rgb + texture(uTex,vUv+uTexel*vec2(1.,-1.)).rgb
+          + texture(uTex,vUv+uTexel*vec2(-1.,1.)).rgb + texture(uTex,vUv+uTexel*vec2(1.,1.)).rgb)*.25;
+  float br = max(c.r,max(c.g,c.b));
+  float k = max(br-uTh,0.); k = k*k/(k+.25);
+  o = vec4(c*(k/max(br,1e-4)),1.);
+}`;
+const BLUR_FS = HEAD + `
+in vec2 vUv; uniform sampler2D uTex; uniform vec2 uDir; out vec4 o;
+void main(){
+  vec3 c = texture(uTex,vUv).rgb*.2270270270;
+  c += (texture(uTex,vUv+uDir*1.3846153846).rgb + texture(uTex,vUv-uDir*1.3846153846).rgb)*.3162162162;
+  c += (texture(uTex,vUv+uDir*3.2307692308).rgb + texture(uTex,vUv-uDir*3.2307692308).rgb)*.0702702703;
+  o = vec4(c,1.);
+}`;
+const COMP_FS = HEAD + `
+in vec2 vUv; uniform sampler2D uScene; uniform sampler2D uB1; uniform sampler2D uB2;
+uniform float uTime; uniform float uFlash; out vec4 o;
+float hash(vec2 p){ return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453); }
+vec3 aces(vec3 x){ return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.); }
+void main(){
+  vec2 cc = vUv-.5;
+  vec2 off = cc*dot(cc,cc)*.012;
+  vec3 s = vec3(texture(uScene,vUv-off).r, texture(uScene,vUv).g, texture(uScene,vUv+off).b);
+  vec3 col = s + texture(uB1,vUv).rgb*.85 + texture(uB2,vUv).rgb*.9;
+  col *= 1.05 + uFlash*.6;
+  col = aces(col);
+  col *= .30 + .70*smoothstep(.86,.18,length(cc*vec2(1.,.9)));
+  col = pow(col, vec3(.95));
+  col += (hash(gl_FragCoord.xy + fract(uTime*7.)*91.)-.5)*.022;
+  o = vec4(col,1.);
+}`;
+
+const P_PART = program(PART_VS, PART_FS);
+const P_SHADOW = program(SHADOW_VS, SHADOW_FS);
+const P_ROOM = program(ROOM_VS, ROOM_FS);
+const P_DUST = program(DUST_VS, PART_FS);
+const P_SPRITE = program(SPRITE_VS, SPRITE_FS);
+const P_PRE = program(FS_VS, PRE_FS);
+const P_BLUR = program(FS_VS, BLUR_FS);
+const P_COMP = program(FS_VS, COMP_FS);
+
+// ---------------------------------------------------------------- forms
+function knot(s) { const r = 2 + Math.cos(3*s); return [r*Math.cos(2*s), r*Math.sin(2*s), Math.sin(3*s)*1.2]; }
+const FORMS = [
+  { num:'I', jp:'線織面', en:'RULED HYPERBOLOID', orient:'none', fn:(u, v) => {
+      // two families of straight lines weaving a hyperboloid — curved space from straight light
+      const R = 1.25, h = 1.3, phi = 2.3;
+      let a, tw;
+      if (v < .5) { a = v*2*TAU; tw = phi; } else { a = (v-.5)*2*TAU + TAU/(M); tw = -phi; }
+      const b = a + tw;
+      const x = R*(Math.cos(a)*(1-u) + Math.cos(b)*u), z = R*(Math.sin(a)*(1-u) + Math.sin(b)*u), y = -h + 2*h*u;
+      const r0 = R*Math.cos(phi/2), k = (R*R - r0*r0)/(h*h);
+      return [x, y, z, x, -k*y, z];
+  }},
+  { num:'II', jp:'結び目', en:'TREFOIL KNOT', orient:'global', fn:(u, v) => {
+      const s = u*TAU, e = 1e-3;
+      const c = knot(s), p = knot(s+e), m = knot(s-e);
+      const T = [p[0]-m[0], p[1]-m[1], p[2]-m[2]];
+      const A = [p[0]-2*c[0]+m[0], p[1]-2*c[1]+m[1], p[2]-2*c[2]+m[2]];
+      const tt = T[0]*T[0]+T[1]*T[1]+T[2]*T[2], at = (A[0]*T[0]+A[1]*T[1]+A[2]*T[2])/tt;
+      let Nn = [A[0]-T[0]*at, A[1]-T[1]*at, A[2]-T[2]*at]; const nl = Math.hypot(...Nn)||1; Nn = Nn.map(q=>q/nl);
+      let B = [T[1]*Nn[2]-T[2]*Nn[1], T[2]*Nn[0]-T[0]*Nn[2], T[0]*Nn[1]-T[1]*Nn[0]]; const bl = Math.hypot(...B)||1; B = B.map(q=>q/bl);
+      const ph = v*TAU + s*3, r = 0.62, cp = Math.cos(ph), sp = Math.sin(ph);
+      return [c[0]+r*(cp*Nn[0]+sp*B[0]), c[1]+r*(cp*Nn[1]+sp*B[1]), c[2]+r*(cp*Nn[2]+sp*B[2])];
+  }},
+  { num:'III', jp:'花弁球', en:'PETAL SPHERE', orient:'point', fn:(u, v) => {
+      const ph = (0.05 + 0.9*u)*Math.PI, th0 = v*TAU;
+      const th = th0 + 1.5*Math.cos(ph);
+      const r = 1 + 0.24*Math.sin(6*th0)*Math.sin(ph);
+      return [r*Math.sin(ph)*Math.cos(th), r*Math.cos(ph)*1.1, r*Math.sin(ph)*Math.sin(th)];
+  }},
+  { num:'IV', jp:'捩れ帯', en:'TRIPLE-TWIST BAND', orient:'point', fn:(u, v) => {
+      const t = u*TAU, w = (v-.5)*1.25, c = Math.cos(1.5*t), s = Math.sin(1.5*t), R = 1.5 + w*c;
+      return [R*Math.cos(t), w*s + 0.38*Math.sin(2*t), R*Math.sin(t)];
+  }},
+  { num:'V', jp:'環柱', en:'RING COLUMN', orient:'point', fn:(u, v) => {
+      const y = -1.35 + 2.7*v, th = u*TAU + y*1.3;
+      const r = 0.62 + 0.32*Math.sin(2.1*y + 0.6) + 0.12*Math.cos(5.3*y);
+      return [r*Math.cos(th), y + 0.07*Math.sin(3*u*TAU + v*31), r*Math.sin(th)];
+  }},
+  { num:'VI', jp:'螺殻', en:'SPIRAL SHELL', orient:'point', fn:(u, v) => {
+      const t = u*5.2*Math.PI, ph = v*TAU, k = Math.exp(0.13*(t - 5.2*Math.PI)), a = 1 + 0.72*Math.cos(ph);
+      return [k*Math.cos(t)*a, 1.9*(1-k) + k*0.72*Math.sin(ph), k*Math.sin(t)*a];
+  }},
+];
+
+function buildForm(f) {
+  const P = new Float32Array(N*3), Nr = new Float32Array(N*3), e = 1e-3;
+  for (let s = 0; s < M; s++) {
+    const v = s / M;
+    for (let k = 0; k < K; k++) {
+      const u = k / (K-1), i = s*K + k, r = f.fn(u, v);
+      let nx, ny, nz;
+      if (r.length > 3) { nx = r[3]; ny = r[4]; nz = r[5]; }
+      else {
+        const a = f.fn(Math.min(1,u+e), v), b = f.fn(Math.max(0,u-e), v), c = f.fn(u, v+e), d = f.fn(u, v-e);
+        const ux = a[0]-b[0], uy = a[1]-b[1], uz = a[2]-b[2], vx = c[0]-d[0], vy = c[1]-d[1], vz = c[2]-d[2];
+        nx = uy*vz - uz*vy; ny = uz*vx - ux*vz; nz = ux*vy - uy*vx;
+      }
+      const l = Math.hypot(nx, ny, nz) || 1;
+      P[i*3] = r[0]; P[i*3+1] = r[1]; P[i*3+2] = r[2];
+      Nr[i*3] = nx/l; Nr[i*3+1] = ny/l; Nr[i*3+2] = nz/l;
+    }
+  }
+  // center + fit into a sphere of radius 1.38
+  let mn = [1e9,1e9,1e9], mx = [-1e9,-1e9,-1e9];
+  for (let i = 0; i < N; i++) for (let j = 0; j < 3; j++) { const q = P[i*3+j]; if (q < mn[j]) mn[j] = q; if (q > mx[j]) mx[j] = q; }
+  const c = [(mn[0]+mx[0])/2, (mn[1]+mx[1])/2, (mn[2]+mx[2])/2];
+  let R = 0;
+  for (let i = 0; i < N; i++) { R = Math.max(R, Math.hypot(P[i*3]-c[0], P[i*3+1]-c[1], P[i*3+2]-c[2])); }
+  const sc = 1.38 / R; let dsum = 0;
+  for (let i = 0; i < N; i++) {
+    for (let j = 0; j < 3; j++) P[i*3+j] = (P[i*3+j]-c[j])*sc;
+    const d = P[i*3]*Nr[i*3] + P[i*3+1]*Nr[i*3+1] + P[i*3+2]*Nr[i*3+2];
+    if (f.orient === 'point' && d < 0) { Nr[i*3] *= -1; Nr[i*3+1] *= -1; Nr[i*3+2] *= -1; }
+    dsum += d;
+  }
+  if (f.orient === 'global' && dsum < 0) for (let i = 0; i < N*3; i++) Nr[i] *= -1;
+  return {P, N: Nr};
+}
+const FDATA = FORMS.map(buildForm);
+
+// ---------------------------------------------------------------- simulation state
+const pos = new Float32Array(N*3), vel = new Float32Array(N*3);
+const carve = new Float32Array(N), hash = new Float32Array(N), delay = new Float32Array(N);
+const gpu = new Float32Array(N*7);
+for (let i = 0; i < N; i++) {
+  hash[i] = Math.random();
+  // start as a single thin pillar of light; the sculpture unfurls out of it
+  const P0 = FDATA[0].P, a = Math.random()*TAU, rr = 0.02*Math.random();
+  pos[i*3] = Math.cos(a)*rr; pos[i*3+1] = P0[i*3+1]*1.15; pos[i*3+2] = Math.sin(a)*rr;
+  carve[i] = 0.9;
+}
+let formA = 0, formB = 0, morphing = false, morphStart = 0, lastMorphEnd = 0;
+
+// ---------------------------------------------------------------- buffers
+const vaoPart = gl.createVertexArray(); gl.bindVertexArray(vaoPart);
+const bufPart = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bufPart);
+gl.bufferData(gl.ARRAY_BUFFER, gpu.byteLength, gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 28, 12);
+gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 28, 24);
+const idx = new Uint16Array(M*(K-1)*2); { let q = 0; for (let s = 0; s < M; s++) for (let k = 0; k < K-1; k++) { idx[q++] = s*K+k; idx[q++] = s*K+k+1; } }
+const bufIdx = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufIdx); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+gl.bindVertexArray(null);
+
+function quadVAO(verts) {
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  gl.bindVertexArray(null); return vao;
+}
+const vaoFloor = quadVAO([-16,FLOOR_Y,WALL_Z, 16,FLOOR_Y,WALL_Z, -16,FLOOR_Y,10, 16,FLOOR_Y,10]);
+const vaoWall = quadVAO([-16,FLOOR_Y,WALL_Z, 16,FLOOR_Y,WALL_Z, -16,12,WALL_Z, 16,12,WALL_Z]);
+
+const DN = 2600;
+const vaoDust = gl.createVertexArray(); gl.bindVertexArray(vaoDust);
+{ const d = new Float32Array(DN*4); for (let i = 0; i < DN; i++) { d[i*4] = (Math.random()*2-1)*6; d[i*4+1] = FLOOR_Y + Math.random()*5.2; d[i*4+2] = WALL_Z + Math.random()*(4.2-WALL_Z); d[i*4+3] = Math.random(); }
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, d, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0); }
+gl.bindVertexArray(null);
+
+const spriteData = new Float32Array(6*7);
+const vaoSprite = gl.createVertexArray(); gl.bindVertexArray(vaoSprite);
+const bufSprite = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bufSprite); gl.bufferData(gl.ARRAY_BUFFER, spriteData.byteLength, gl.DYNAMIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 28, 12);
+gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 28, 24);
+gl.bindVertexArray(null);
+const vaoEmpty = gl.createVertexArray();
+const maxPoint = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1];
+
+// ---------------------------------------------------------------- framebuffers
+let fmt = hasFloat ? {i: gl.RGBA16F, t: gl.HALF_FLOAT} : {i: gl.RGBA8, t: gl.UNSIGNED_BYTE};
+let W = 1, H = 1, DPR = 1, fbScene, fbMSAA, fbA, fbB, fbC, fbD;
+function makeFBO(w, h) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, fmt.i, w, h, 0, gl.RGBA, fmt.t, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return {t, f, w, h, ok};
+}
+function makeMSAA(w, h) {
+  try {
+    const rb = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+    gl.renderbufferStorageMultisample(gl.RENDERBUFFER, Math.min(4, gl.getParameter(gl.MAX_SAMPLES)), fmt.i, w, h);
+    const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (!ok) { gl.deleteFramebuffer(f); gl.deleteRenderbuffer(rb); return null; }
+    return {f, rb};
+  } catch (e) { return null; }
+}
+function freeFBO(o) { if (!o) return; if (o.t) gl.deleteTexture(o.t); if (o.rb) gl.deleteRenderbuffer(o.rb); gl.deleteFramebuffer(o.f); }
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 1.75);
+  W = Math.max(2, Math.floor(innerWidth*DPR)); H = Math.max(2, Math.floor(innerHeight*DPR));
+  canvas.width = W; canvas.height = H;
+  [fbScene, fbMSAA, fbA, fbB, fbC, fbD].forEach(freeFBO);
+  fbScene = makeFBO(W, H);
+  if (!fbScene.ok && hasFloat) { fmt = {i: gl.RGBA8, t: gl.UNSIGNED_BYTE}; freeFBO(fbScene); fbScene = makeFBO(W, H); }
+  fbMSAA = makeMSAA(W, H);
+  const qw = Math.max(1, W>>2), qh = Math.max(1, H>>2), ew = Math.max(1, W>>3), eh = Math.max(1, H>>3);
+  fbA = makeFBO(qw, qh); fbB = makeFBO(qw, qh); fbC = makeFBO(ew, eh); fbD = makeFBO(ew, eh);
+}
+addEventListener('resize', resize); resize();
+
+// ---------------------------------------------------------------- camera
+const cam = {eye:[0,1,6.4], f:[0,0,-1], r:[1,0,0], u:[0,1,0], VP:new Float32Array(16), fov:40*Math.PI/180};
+function norm(a) { const l = Math.hypot(a[0],a[1],a[2]) || 1; return [a[0]/l, a[1]/l, a[2]/l]; }
+function cross(a, b) { return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+function updateCamera(t, parX, parY) {
+  const e = [Math.sin(t*0.043)*1.0 + parX*0.45, 1.05 + Math.sin(t*0.061)*0.18 + parY*0.15, 6.5 + Math.sin(t*0.05)*0.35];
+  const tg = [0, -0.32, 0];
+  const f = norm([tg[0]-e[0], tg[1]-e[1], tg[2]-e[2]]), r = norm(cross(f, [0,1,0])), u = cross(r, f);
+  cam.eye = e; cam.f = f; cam.r = r; cam.u = u;
+  const V = [r[0],u[0],-f[0],0, r[1],u[1],-f[1],0, r[2],u[2],-f[2],0,
+    -(r[0]*e[0]+r[1]*e[1]+r[2]*e[2]), -(u[0]*e[0]+u[1]*e[1]+u[2]*e[2]), (f[0]*e[0]+f[1]*e[1]+f[2]*e[2]), 1];
+  const asp = W/H, fy = 1/Math.tan(cam.fov/2), n = 0.1, fa = 60;
+  const P = [fy/asp,0,0,0, 0,fy,0,0, 0,0,(fa+n)/(n-fa),-1, 0,0,2*fa*n/(n-fa),0];
+  for (let c = 0; c < 4; c++) for (let rr = 0; rr < 4; rr++) {
+    let s = 0; for (let k = 0; k < 4; k++) s += P[k*4+rr]*V[c*4+k]; cam.VP[c*4+rr] = s;
+  }
+}
+function ray(nx, ny) {
+  const th = Math.tan(cam.fov/2), asp = W/H, f = cam.f, r = cam.r, u = cam.u;
+  return norm([f[0]+r[0]*nx*th*asp+u[0]*ny*th, f[1]+r[1]*nx*th*asp+u[1]*ny*th, f[2]+r[2]*nx*th*asp+u[2]*ny*th]);
+}
+
+// ---------------------------------------------------------------- visitors (pointers = lights = chisels)
+const visitors = [];
+let colorCursor = 1, lastInput = -1e9, lastMouse = 0, interacted = false;
+function makeVisitor(id, kind) {
+  const v = {id, kind, nx:0, ny:0, down:false, alive:true, I:0, pos:null, prev:null, vel:[0,0,0], t0:0, sx:0, sy:0, moved:0,
+    col: kind === 'ghost' ? GHOST_COL : kind === 'mouse' ? PALETTE[0] : PALETTE[(colorCursor++ % (PALETTE.length-1)) + 1]};
+  visitors.push(v); return v;
+}
+const ghost = makeVisitor('ghost', 'ghost'); ghost.alive = false;
+function findVisitor(e, create) {
+  let v = visitors.find(q => q.id === e.pointerId && q.alive);
+  if (!v && create) v = makeVisitor(e.pointerId, e.pointerType === 'mouse' ? 'mouse' : 'touch');
+  return v;
+}
+function setNDC(v, e) { v.nx = e.clientX/innerWidth*2-1; v.ny = 1 - e.clientY/innerHeight*2; }
+function touchInput(now) {
+  lastInput = now;
+  if (!interacted) { interacted = true; setTimeout(() => hint.style.opacity = 0, 7000); }
+}
+canvas.addEventListener('pointerdown', e => {
+  const now = performance.now()/1000;
+  try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+  const v = findVisitor(e, true); setNDC(v, e);
+  v.down = true; v.t0 = now; v.sx = e.clientX; v.sy = e.clientY; v.moved = 0;
+  touchInput(now);
+});
+canvas.addEventListener('pointermove', e => {
+  const now = performance.now()/1000;
+  const v = findVisitor(e, e.pointerType === 'mouse' || e.pointerType === 'pen' || e.buttons > 0);
+  if (!v) return;
+  setNDC(v, e); v.moved += Math.abs(e.movementX || 0) + Math.abs(e.movementY || 0);
+  if (v.down) v.moved = Math.max(v.moved, Math.hypot(e.clientX-v.sx, e.clientY-v.sy));
+  touchInput(now);
+  if (e.pointerType === 'mouse') { lastMouse = now; document.body.classList.remove('idle'); }
+});
+function endPointer(e, cancel) {
+  const v = findVisitor(e, false); if (!v) return;
+  const now = performance.now()/1000;
+  if (!cancel && v.down && now - v.t0 < 0.32 && Math.hypot(e.clientX-v.sx, e.clientY-v.sy) < 14) tap(v);
+  v.down = false;
+  if (e.pointerType !== 'mouse' || cancel) v.alive = false;
+}
+canvas.addEventListener('pointerup', e => endPointer(e, false));
+canvas.addEventListener('pointercancel', e => endPointer(e, true));
+canvas.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') { const v = findVisitor(e, false); if (v) v.alive = false; } });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+const shocks = [];
+let flash = 0;
+function tap(v) {
+  // shockwave from the point where the visitor's ray passes closest to the sculpture's core
+  const O = cam.eye, D = ray(v.nx, v.ny), s = -(O[0]*D[0]+O[1]*D[1]+O[2]*D[2]);
+  shocks.push({x:O[0]+D[0]*s, y:O[1]+D[1]*s, z:O[2]+D[2]*s, t0:clock});
+  flash = 1;
+  if (!morphing) nextForm();
+}
+addEventListener('keydown', e => {
+  if (e.key === 'f' || e.key === 'F') { if (!document.fullscreenElement) document.documentElement.requestFullscreen?.(); else document.exitFullscreen?.(); }
+  else if (e.key === 'h' || e.key === 'H') document.body.classList.toggle('hide');
+  else if (e.key === ' ' || e.key === 'ArrowRight') { e.preventDefault(); shocks.push({x:0,y:0,z:0,t0:clock}); flash = 1; if (!morphing) nextForm(); }
+});
+
+// ---------------------------------------------------------------- HUD
+const formEl = document.getElementById('form'), hint = document.getElementById('hint'), meterEl = document.querySelector('#meter div');
+function showForm(i) {
+  formEl.style.opacity = 0;
+  setTimeout(() => {
+    const f = FORMS[i];
+    formEl.innerHTML = `<span class="num">${f.num}</span><span class="jp">${f.jp}</span><br><span class="en">${f.en}</span>`;
+    formEl.style.opacity = 1;
+  }, 1100);
+}
+setTimeout(() => { if (!interacted) hint.style.opacity = 1; }, 2500);
+setTimeout(() => { if (!interacted) hint.style.opacity = 0; }, 16000);
+
+function nextForm() {
+  formB = (formA + 1) % FORMS.length;
+  const P = FDATA[formB].P;
+  for (let i = 0; i < N; i++) delay[i] = 0.5*((P[i*3+1] + 1.4)/2.8) + 0.1*hash[i];   // sweep upward
+  morphing = true; morphStart = clock;
+  showForm(formB);
+}
+
+// ---------------------------------------------------------------- per-frame simulation
+let clock = 0, rotY = 0, parX = 0, parY = 0;
+const Lpos = new Float32Array(16), Lcol = new Float32Array(12);
+let nL = 0, shadowLights = [];
+
+function simulate(dt) {
+  const step = dt*60;
+  // --- visitors
+  const now = performance.now()/1000;
+  const anyReal = visitors.some(v => v !== ghost && v.alive);
+  ghost.alive = !anyReal && (now - lastInput > 6);
+  ghost.nx = 0.58*Math.sin(clock*0.29) + 0.16*Math.sin(clock*0.83+1.3);
+  ghost.ny = 0.30*Math.sin(clock*0.21+0.7) + 0.12*Math.sin(clock*0.67) + 0.05;
+  ghost.down = Math.sin(clock*0.13) > 0.93;
+  const tools = [];
+  let px = 0, py = 0, pw = 0;
+  for (let k = visitors.length-1; k >= 0; k--) {
+    const v = visitors[k];
+    const tgt = v.alive ? (v.down ? 1.55 : 1.0) : 0;
+    v.I += (tgt - v.I)*(1 - Math.pow(v.alive ? 0.93 : 0.95, step));
+    if (!v.alive && v.I < 0.005 && v !== ghost) { visitors.splice(k, 1); continue; }
+    const O = cam.eye, D = ray(v.nx, v.ny);
+    const s = -(O[0]*D[0]+O[1]*D[1]+O[2]*D[2]) - 2.4;
+    const p = [O[0]+D[0]*s, Math.max(FLOOR_Y+0.3, O[1]+D[1]*s), O[2]+D[2]*s];
+    if (!v.prev) v.prev = p.slice();
+    const a = 0.35;
+    for (let j = 0; j < 3; j++) { v.vel[j] += ((p[j]-v.prev[j])/Math.max(step, 0.2) - v.vel[j])*a; }
+    v.prev = p; v.pos = p;
+    if (v.I > 0.02) {
+      const sp = Math.min(Math.hypot(v.vel[0], v.vel[1], v.vel[2]), 0.25);
+      const str = (0.0012 + sp*0.22)*(v.down ? 2.4 : 1)*v.I*(v === ghost ? 0.7 : 1);
+      const R = 0.22 + sp*1.4 + (v.down ? 0.2 : 0);
+      tools.push({ox:O[0], oy:O[1], oz:O[2], dx:D[0], dy:D[1], dz:D[2], vx:v.vel[0], vy:v.vel[1], vz:v.vel[2], str, R, R2:R*R});
+      px += v.nx*v.I; py += v.ny*v.I; pw += v.I;
+    }
+  }
+  parX += ((pw ? px/pw : 0) - parX)*0.02*step;
+  parY += ((pw ? py/pw : 0) - parY)*0.02*step;
+
+  // --- lights for shaders
+  const lit = visitors.filter(v => v.I > 0.01 && v.pos).sort((a, b) => b.I - a.I).slice(0, 4);
+  nL = lit.length;
+  lit.forEach((v, i) => { Lpos.set([v.pos[0], v.pos[1], v.pos[2], v.I*3.2], i*4); Lcol.set(v.col, i*3); });
+  shadowLights = lit.slice(0, 3);
+
+  // --- shocks
+  for (let k = shocks.length-1; k >= 0; k--) if (clock - shocks[k].t0 > 1.8) shocks.splice(k, 1);
+  const sh = shocks.map(s => { const age = clock - s.t0; return {x:s.x, y:s.y, z:s.z, r:age*3.0, a:0.022*(1-age/1.8)*step}; });
+
+  // --- morph
+  let mp = 1;
+  if (morphing) {
+    mp = (clock - morphStart)/MORPH_DUR;
+    if (mp >= 1) { morphing = false; formA = formB; lastMorphEnd = clock; mp = 1; }
+  } else if (clock - lastMorphEnd > AUTO_MORPH && clock > 8) nextForm();
+  meterEl.style.width = (morphing ? 100 : Math.min(100, (clock - lastMorphEnd)/AUTO_MORPH*100)) + '%';
+
+  const A = FDATA[formA], B = FDATA[formB], AP = A.P, AN = A.N, BP = B.P, BN = B.N;
+  rotY += dt*0.075;
+  const tilt = 0.11*Math.sin(clock*0.09);
+  const cy = Math.cos(rotY), sy = Math.sin(rotY), cx = Math.cos(tilt), sx = Math.sin(tilt);
+  const damp = Math.pow(0.9, step), cdec = Math.pow(0.9915, step), kBase = 0.045*step;
+  const nT = tools.length, nS = sh.length, tm = clock*0.9;
+
+  for (let i = 0; i < N; i++) {
+    const i3 = i*3, h = hash[i];
+    let tx = AP[i3], ty = AP[i3+1], tz = AP[i3+2], nx = AN[i3], ny = AN[i3+1], nz = AN[i3+2];
+    if (morphing) {
+      let l = mp*1.65 - delay[i]; l = l < 0 ? 0 : l > 1 ? 1 : l;
+      const e = l < .5 ? 4*l*l*l : 1 - Math.pow(-2*l+2, 3)/2;
+      tx += (BP[i3]-tx)*e; ty += (BP[i3+1]-ty)*e; tz += (BP[i3+2]-tz)*e;
+      nx += (BN[i3]-nx)*e; ny += (BN[i3+1]-ny)*e; nz += (BN[i3+2]-nz)*e;
+      if (l > 0 && l < 1) {
+        const sw = Math.sin(Math.PI*l), amp = sw*(0.2 + 0.55*h);
+        tx += nx*amp; ty += ny*amp*0.6 + sw*0.25*(h-0.5); tz += nz*amp;
+        const ang = sw*(h-0.5)*1.8, ca = Math.cos(ang), sa = Math.sin(ang);
+        const rx = tx*ca - tz*sa; tz = tx*sa + tz*ca; tx = rx;
+      }
+    }
+    // breathing
+    const br = 1 + 0.016*Math.sin(tm + ty*2.4 + h*0.6);
+    tx *= br; ty *= br; tz *= br;
+    // rotate: tilt (X) then spin (Y)
+    let y1 = ty*cx - tz*sx, z1 = ty*sx + tz*cx;
+    const X = tx*cy + z1*sy, Z = -tx*sy + z1*cy, Y = y1;
+    let ny1 = ny*cx - nz*sx, nz1 = ny*sx + nz*cx;
+    const NX = nx*cy + nz1*sy, NZ = -nx*sy + nz1*cy, NY = ny1;
+
+    let p0 = pos[i3], p1 = pos[i3+1], p2 = pos[i3+2];
+    let v0 = vel[i3], v1 = vel[i3+1], v2 = vel[i3+2];
+    let c = carve[i];
+    const k = kBase*(1 - 0.93*c)*(0.8 + 0.4*h);
+    v0 += (X-p0)*k; v1 += (Y-p1)*k; v2 += (Z-p2)*k;
+
+    for (let t = 0; t < nT; t++) {
+      const T = tools[t];
+      const wx = p0-T.ox, wy = p1-T.oy, wz = p2-T.oz;
+      const pr = wx*T.dx + wy*T.dy + wz*T.dz;
+      const qx = wx - T.dx*pr, qy = wy - T.dy*pr, qz = wz - T.dz*pr;
+      const d2 = qx*qx + qy*qy + qz*qz;
+      if (d2 < T.R2) {
+        const d = Math.sqrt(d2) + 1e-5; let f = 1 - d/T.R; f = f*f*T.str*step;
+        v0 += qx/d*f + T.vx*f*2.2; v1 += qy/d*f + T.vy*f*2.2; v2 += qz/d*f + T.vz*f*2.2;
+        c += f*30;
+      }
+    }
+    for (let s = 0; s < nS; s++) {
+      const S = sh[s];
+      const dx = p0-S.x, dy = p1-S.y, dz = p2-S.z, d = Math.sqrt(dx*dx+dy*dy+dz*dz) + 1e-4;
+      const q = (d - S.r)*5, g = Math.exp(-q*q)*S.a;
+      if (g > 1e-5) { v0 += dx/d*g; v1 += dy/d*g; v2 += dz/d*g; c += g*8; }
+    }
+    if (c > 1) c = 1;
+    v0 *= damp; v1 *= damp; v2 *= damp;
+    p0 += v0*step; p1 += v1*step; p2 += v2*step;
+    pos[i3] = p0; pos[i3+1] = p1; pos[i3+2] = p2;
+    vel[i3] = v0; vel[i3+1] = v1; vel[i3+2] = v2;
+    carve[i] = c*cdec;
+    let en = Math.sqrt(v0*v0 + v1*v1 + v2*v2)*13 + c*0.12;
+    if (en > 1.2) en = 1.2;
+    const o = i*7;
+    gpu[o] = p0; gpu[o+1] = p1; gpu[o+2] = p2; gpu[o+3] = NX; gpu[o+4] = NY; gpu[o+5] = NZ; gpu[o+6] = en;
+  }
+}
+
+// ---------------------------------------------------------------- render
+function setLights(P) {
+  gl.uniform4fv(P.u.uL, Lpos); gl.uniform3fv(P.u.uLC, Lcol); gl.uniform1i(P.u.uNL, nL);
+}
+function fullscreen(P, target, w, h) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target); gl.viewport(0, 0, w, h);
+  gl.bindVertexArray(vaoEmpty); gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+function bindTex(P, name, unit, tex) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(P.u[name], unit); }
+
+function render() {
+  const target = fbMSAA ? fbMSAA.f : fbScene.f;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+  gl.viewport(0, 0, W, H);
+  gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.disable(gl.DEPTH_TEST);
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, bufPart); gl.bufferSubData(gl.ARRAY_BUFFER, 0, gpu);
+
+  // room
+  gl.disable(gl.BLEND);
+  gl.useProgram(P_ROOM.p); setLights(P_ROOM);
+  gl.uniformMatrix4fv(P_ROOM.u.uVP, false, cam.VP); gl.uniform3fv(P_ROOM.u.uCam, cam.eye);
+  gl.uniform1f(P_ROOM.u.uFloorY, FLOOR_Y); gl.uniform1f(P_ROOM.u.uWallZ, WALL_Z);
+  gl.uniform3f(P_ROOM.u.uN, 0, 1, 0); gl.bindVertexArray(vaoFloor); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.uniform3f(P_ROOM.u.uN, 0, 0, 1); gl.bindVertexArray(vaoWall); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+  // shadows (multiplicative darkening)
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA);
+  gl.useProgram(P_SHADOW.p);
+  gl.uniformMatrix4fv(P_SHADOW.u.uVP, false, cam.VP); gl.uniform1f(P_SHADOW.u.uPx, DPR);
+  gl.uniform1f(P_SHADOW.u.uFloorY, FLOOR_Y); gl.uniform1f(P_SHADOW.u.uWallZ, WALL_Z);
+  gl.bindVertexArray(vaoPart);
+  for (const v of shadowLights) {
+    gl.uniform4f(P_SHADOW.u.uLight, v.pos[0], v.pos[1], v.pos[2], v.I*3.2);
+    for (const pl of [[0,1,0,FLOOR_Y],[0,0,1,WALL_Z]]) {
+      gl.uniform4f(P_SHADOW.u.uPlane, pl[0], pl[1], pl[2], pl[3]);
+      gl.uniform1f(P_SHADOW.u.uIsPoint, 0); gl.uniform1f(P_SHADOW.u.uAlpha, 0.26);
+      gl.drawElements(gl.LINES, idx.length, gl.UNSIGNED_SHORT, 0);
+      gl.uniform1f(P_SHADOW.u.uIsPoint, 1); gl.uniform1f(P_SHADOW.u.uAlpha, 0.09);
+      gl.drawArrays(gl.POINTS, 0, N);
+    }
+  }
+
+  // light (additive)
+  gl.blendFunc(gl.ONE, gl.ONE);
+  gl.useProgram(P_DUST.p); setLights(P_DUST);
+  gl.uniformMatrix4fv(P_DUST.u.uVP, false, cam.VP); gl.uniform1f(P_DUST.u.uTime, clock); gl.uniform1f(P_DUST.u.uPx, DPR);
+  gl.uniform1f(P_DUST.u.uFloorY, FLOOR_Y); gl.uniform1f(P_DUST.u.uMode, 0);
+  gl.bindVertexArray(vaoDust); gl.drawArrays(gl.POINTS, 0, DN);
+
+  gl.useProgram(P_PART.p); setLights(P_PART);
+  gl.uniformMatrix4fv(P_PART.u.uVP, false, cam.VP); gl.uniform3fv(P_PART.u.uCam, cam.eye); gl.uniform1f(P_PART.u.uPx, DPR);
+  gl.bindVertexArray(vaoPart);
+  gl.uniform1f(P_PART.u.uMode, 1); gl.drawElements(gl.LINES, idx.length, gl.UNSIGNED_SHORT, 0);
+  gl.uniform1f(P_PART.u.uMode, 0); gl.drawArrays(gl.POINTS, 0, N);
+
+  // light sources
+  let ns = 0;
+  for (const v of visitors) {
+    if (v.I < 0.01 || !v.pos || ns >= 6) continue;
+    spriteData.set([v.pos[0], v.pos[1], v.pos[2], v.col[0]*v.I, v.col[1]*v.I, v.col[2]*v.I, 70 + 30*v.I], ns*7); ns++;
+  }
+  if (ns) {
+    gl.useProgram(P_SPRITE.p);
+    gl.uniformMatrix4fv(P_SPRITE.u.uVP, false, cam.VP); gl.uniform1f(P_SPRITE.u.uPx, DPR); gl.uniform1f(P_SPRITE.u.uMax, maxPoint);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufSprite); gl.bufferSubData(gl.ARRAY_BUFFER, 0, spriteData);
+    gl.bindVertexArray(vaoSprite); gl.drawArrays(gl.POINTS, 0, ns);
+  }
+  gl.disable(gl.BLEND);
+
+  if (fbMSAA) {
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbMSAA.f); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fbScene.f);
+    gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+  }
+
+  // bloom
+  gl.useProgram(P_PRE.p); bindTex(P_PRE, 'uTex', 0, fbScene.t);
+  gl.uniform2f(P_PRE.u.uTexel, 1/W, 1/H); gl.uniform1f(P_PRE.u.uTh, hasFloat ? 0.32 : 0.28);
+  fullscreen(P_PRE, fbA.f, fbA.w, fbA.h);
+  gl.useProgram(P_BLUR.p);
+  const blur = (src, dst, w, h, dx, dy) => { bindTex(P_BLUR, 'uTex', 0, src.t); gl.uniform2f(P_BLUR.u.uDir, dx/w, dy/h); fullscreen(P_BLUR, dst.f, dst.w, dst.h); };
+  blur(fbA, fbB, fbA.w, fbA.h, 1, 0); blur(fbB, fbA, fbA.w, fbA.h, 0, 1);
+  blur(fbA, fbC, fbA.w, fbA.h, 1, 0); blur(fbC, fbD, fbC.w, fbC.h, 0, 1);
+  blur(fbD, fbC, fbC.w, fbC.h, 2, 0); blur(fbC, fbD, fbC.w, fbC.h, 0, 2);
+
+  gl.useProgram(P_COMP.p);
+  bindTex(P_COMP, 'uScene', 0, fbScene.t); bindTex(P_COMP, 'uB1', 1, fbA.t); bindTex(P_COMP, 'uB2', 2, fbD.t);
+  gl.uniform1f(P_COMP.u.uTime, clock); gl.uniform1f(P_COMP.u.uFlash, flash);
+  fullscreen(P_COMP, null, W, H);
+}
+
+// ---------------------------------------------------------------- loop
+let last = performance.now();
+function frame(t) {
+  const dt = Math.min(0.05, Math.max(0.001, (t - last)/1000)); last = t;
+  clock += dt;
+  flash *= Math.pow(0.9, dt*60);
+  if (performance.now()/1000 - lastMouse > 3) document.body.classList.add('idle');
+  updateCamera(clock, parX, parY);
+  simulate(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

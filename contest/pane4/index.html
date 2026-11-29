@@ -1,0 +1,896 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>縁織 — enishi-ori</title>
+<style>
+  :root{
+    --ink:#e9e2d0; --dim:rgba(233,226,208,.55); --faint:rgba(233,226,208,.28); --gold:#c9a96e;
+  }
+  html,body{margin:0;height:100%;background:#04050c;overflow:hidden;touch-action:none;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  body{font-family:"Hiragino Mincho ProN","Yu Mincho","YuMincho","Noto Serif JP","Hiragino Mincho Pro",serif;color:var(--ink)}
+  canvas#c{position:fixed;inset:0;width:100%;height:100%;display:block;cursor:none}
+  .ui{position:fixed;pointer-events:none;transition:opacity 1.2s ease}
+  body.hide-ui .ui{opacity:0!important}
+  #title{right:clamp(18px,3vw,48px);top:clamp(48px,8vh,96px);writing-mode:vertical-rl;text-orientation:upright;white-space:nowrap}
+  #title>*{white-space:nowrap}
+  #title h1{margin:0;font-weight:400;font-size:clamp(34px,4.4vw,64px);letter-spacing:.35em;color:var(--ink);
+    text-shadow:0 0 24px rgba(201,169,110,.25)}
+  #title .sub{font-size:clamp(11px,1vw,14px);letter-spacing:.42em;color:var(--dim);margin-top:5.2em;margin-right:1.4em}
+  #title .roman{writing-mode:vertical-rl;text-orientation:mixed;font-family:Georgia,"Times New Roman",serif;
+    font-style:italic;font-size:clamp(10px,.85vw,13px);letter-spacing:.3em;color:var(--gold);opacity:.8;margin-top:6.4em;margin-right:.8em}
+  #stats{left:clamp(16px,2.4vw,40px);bottom:clamp(18px,3vh,40px);font-size:clamp(11px,1vw,14px);letter-spacing:.18em;color:var(--dim);
+    display:flex;gap:1.6em;flex-wrap:wrap;max-width:60vw}
+  #stats b{font-weight:400;color:var(--ink);font-variant-numeric:tabular-nums;font-family:Georgia,serif;font-size:1.25em;margin:0 .25em}
+  #hint{left:50%;bottom:clamp(54px,9vh,96px);transform:translateX(-50%);font-size:clamp(13px,1.35vw,19px);letter-spacing:.32em;
+    color:var(--ink);text-shadow:0 0 18px rgba(0,0,0,.9);white-space:nowrap;opacity:0}
+  #keys{left:clamp(16px,2.4vw,40px);top:clamp(16px,2.6vh,34px);font-size:11px;letter-spacing:.14em;color:var(--faint);line-height:1.9}
+  #keys kbd{font-family:Georgia,serif;border:1px solid var(--faint);border-radius:3px;padding:0 .4em;margin-right:.35em;color:var(--dim)}
+  #sound{left:50%;top:clamp(16px,3vh,34px);transform:translateX(-50%);font-size:12px;letter-spacing:.24em;color:var(--dim);
+    border:1px solid var(--faint);border-radius:99px;padding:.45em 1.3em;background:rgba(4,5,12,.45)}
+  #cam{right:clamp(16px,2.4vw,40px);bottom:clamp(18px,3vh,40px);width:160px;height:120px;border:1px solid var(--faint);
+    border-radius:4px;display:none;opacity:.75}
+  body.cam-on #cam{display:block}
+  @media (max-width:640px){
+    #keys{display:none}
+    #stats{gap:.9em;max-width:70vw}
+    #hint{white-space:normal;width:86vw;text-align:center;letter-spacing:.18em}
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div class="ui" id="title">
+  <h1>縁織</h1>
+  <div class="sub">すれ違う動きを　一枚の布に織る</div>
+  <div class="roman">enishi-ori — a loom for passersby</div>
+</div>
+<div class="ui" id="keys">
+  <div><kbd>W</kbd>カメラで参加　<kbd>F</kbd>全画面</div>
+  <div><kbd>S</kbd>布を保存　<kbd>C</kbd>布を断つ　<kbd>H</kbd>表示</div>
+</div>
+<div class="ui" id="sound">クリック／タップで音が入ります</div>
+<div class="ui" id="hint"></div>
+<div class="ui" id="stats">
+  <span>糸<b id="sThreads">0</b>本</span>
+  <span>織った長さ<b id="sLen">0.0</b>m</span>
+  <span>結び<b id="sKnots">0</b></span>
+  <span>縁<b id="sEn">0</b></span>
+</div>
+<canvas class="ui" id="cam" width="160" height="120"></canvas>
+
+<script>
+(() => {
+'use strict';
+/* =========================================================
+   縁織 enishi-ori
+   画面は一台の織機。縦に張られた経糸（たていと）は琴の弦。
+   来場者の動きは杼（ひ）となって緯糸（よこいと）を運び、
+   経糸を交互にくぐって本物の平織りを織り上げる。
+   ・経糸を横切ると弦が震え、都節音階の音が鳴る
+   ・立ち止まると「結び」の文様が生まれ、アルペジオが響く
+   ・他人の糸と交わると「縁」が灯り、布に印として残る
+   布はゆっくりと巻き取られ、会場に居合わせた人々の
+   動きの記録として上へと流れていく。
+   ========================================================= */
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const bg = document.createElement('canvas');
+let W = 0, H = 0, DPR = 1, S = 1;
+let TOP = 30, BOT = 0;
+let spacing = 20, warpX0 = 0, warps = [];
+
+/* ---------- 色：日本の伝統色 ---------- */
+const PALETTE = [
+  ['紅',208,56,74],['朱',230,104,50],['山吹',242,170,32],['若竹',98,178,112],
+  ['浅葱',52,170,188],['藤',160,148,214],['桜',246,170,188],['白練',238,236,228],
+  ['金茶',222,164,72],['瑠璃',70,112,214],['萌黄',170,196,60],['珊瑚',240,128,112]
+];
+const COLORS = PALETTE.map(([n,r,g,b]) => {
+  const m = v => Math.round(v + (255 - v) * .55);
+  return { n, r, g, b, base:`rgb(${r},${g},${b})`, hl:`rgba(${m(r)},${m(g)},${m(b)},.62)`,
+           a: al => `rgba(${r},${g},${b},${al})` };
+});
+
+/* ---------- 状態 ---------- */
+let scroll = 0, scrollV = 0, cutting = false, cutStart = 0;
+let threads = [], tidSeq = 0, totalPts = 0, totalLen = 0;
+let knotCount = 0, enCount = 0;
+let sparks = [], enDots = [], labels = [];
+const grid = new Map();
+const CELL = 12;
+const agents = new Map();
+let lastRealInput = -99, T = 0;
+
+/* ---------- サイズ ---------- */
+function resize(){
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  S = Math.max(.75, Math.min(2.2, Math.min(W, H) / 900));
+  TOP = Math.round(26 * S); BOT = H - Math.round(26 * S);
+  spacing = Math.max(13, Math.min(30, W / 72));
+  const n = Math.floor((W - 2 * spacing) / spacing) + 1;
+  warpX0 = (W - (n - 1) * spacing) / 2;
+  const old = warps;
+  warps = [];
+  for (let i = 0; i < n; i++){
+    warps.push({ x: warpX0 + i * spacing, plucks: [], glow: 0, gc: null, lastSnd: -1,
+                 om: Math.PI * 2 * (5.2 + (i * 7 % 11) * .45) });
+  }
+  // 結び目の位置は旧経糸にあるが、見た目の破綻は小さいので保持
+  buildBg();
+}
+function buildBg(){
+  bg.width = cv.width; bg.height = cv.height;
+  const g = bg.getContext('2d');
+  g.setTransform(DPR,0,0,DPR,0,0);
+  const rg = g.createRadialGradient(W/2, H*.58, 0, W/2, H*.58, Math.hypot(W, H) * .62);
+  rg.addColorStop(0, '#151b3d'); rg.addColorStop(.5, '#0b0f25'); rg.addColorStop(1, '#03040a');
+  g.fillStyle = rg; g.fillRect(0,0,W,H);
+  // 和紙のような粒子
+  const tile = document.createElement('canvas'); tile.width = tile.height = 192;
+  const tg = tile.getContext('2d'); const id = tg.createImageData(192,192);
+  for (let i = 0; i < id.data.length; i += 4){
+    const v = Math.random() * 255; id.data[i]=id.data[i+1]=id.data[i+2]=v; id.data[i+3]=14;
+  }
+  tg.putImageData(id,0,0);
+  g.fillStyle = g.createPattern(tile, 'repeat'); g.fillRect(0,0,W,H);
+  // 繊維のかすれ
+  g.globalAlpha = .035; g.strokeStyle = '#d8ccb0'; g.lineWidth = .6;
+  for (let i = 0; i < 260; i++){
+    const x = Math.random()*W, y = Math.random()*H, l = 20 + Math.random()*90, a = (Math.random()-.5)*.5;
+    g.beginPath(); g.moveTo(x,y); g.quadraticCurveTo(x+l*.5, y+Math.sin(a)*l*.5+6, x+Math.cos(a)*l, y+Math.sin(a)*l); g.stroke();
+  }
+  g.globalAlpha = 1;
+}
+addEventListener('resize', resize);
+resize();
+
+/* =========================================================
+   音：都節音階の琴、縁の鈴
+   ========================================================= */
+let AC = null, master = null, noiseBuf = null, sndCursor = 0;
+const SCALE = [0,1,5,7,8];
+function initAudio(){
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch(e) { return; }
+  master = AC.createGain(); master.gain.value = .55;
+  const comp = AC.createDynamicsCompressor();
+  comp.threshold.value = -16; comp.ratio.value = 5;
+  const rev = AC.createConvolver();
+  const len = AC.sampleRate * 3.6, ir = AC.createBuffer(2, len, AC.sampleRate);
+  for (let c = 0; c < 2; c++){
+    const d = ir.getChannelData(c);
+    for (let i = 0; i < len; i++) d[i] = (Math.random()*2-1) * Math.pow(1 - i/len, 3.2);
+  }
+  rev.buffer = ir;
+  const wet = AC.createGain(); wet.gain.value = .5;
+  const dry = AC.createGain(); dry.gain.value = .8;
+  master.connect(dry); dry.connect(comp);
+  master.connect(rev); rev.connect(wet); wet.connect(comp);
+  comp.connect(AC.destination);
+  noiseBuf = AC.createBuffer(1, AC.sampleRate * .05, AC.sampleRate);
+  const nd = noiseBuf.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = (Math.random()*2-1) * (1 - i/nd.length);
+  document.getElementById('sound').style.opacity = 0;
+}
+const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+function warpMidi(i){
+  const idx = Math.floor(i / warps.length * 19);
+  return 50 + 12 * Math.floor(idx / 5) + SCALE[idx % 5];
+}
+function schedule(){
+  const t = Math.max(AC.currentTime + .005, sndCursor + .016);
+  if (t - AC.currentTime > .14) return -1;
+  sndCursor = t; return t;
+}
+function kotoNote(i, vel, pan){
+  if (!AC || AC.state !== 'running') return;
+  const w = warps[i];
+  if (AC.currentTime - w.lastSnd < .07) return;
+  const t = schedule(); if (t < 0) return;
+  w.lastSnd = t;
+  const f = mtof(warpMidi(i)) * (1 + (Math.random() - .5) * .004);
+  const out = AC.createGain(); out.gain.value = vel * .32;
+  const p = AC.createStereoPanner ? AC.createStereoPanner() : null;
+  if (p){ p.pan.value = pan; out.connect(p); p.connect(master); } else out.connect(master);
+  const parts = [[1,1,2.4],[2,.45,1.1],[3,.22,.55],[4.02,.1,.3]];
+  for (const [h, g, d] of parts){
+    const o = AC.createOscillator(); o.type = h === 1 ? 'triangle' : 'sine';
+    o.frequency.value = f * h;
+    const e = AC.createGain();
+    e.gain.setValueAtTime(0, t);
+    e.gain.linearRampToValueAtTime(g, t + .004);
+    e.gain.exponentialRampToValueAtTime(.0001, t + d);
+    o.connect(e); e.connect(out); o.start(t); o.stop(t + d + .05);
+  }
+  // 爪の擦れ音
+  const n = AC.createBufferSource(); n.buffer = noiseBuf;
+  const bp = AC.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = f * 5; bp.Q.value = 2;
+  const ng = AC.createGain(); ng.gain.value = .22;
+  n.connect(bp); bp.connect(ng); ng.connect(out); n.start(t);
+}
+function bell(big, pan){
+  if (!AC || AC.state !== 'running') return;
+  const t = AC.currentTime + .01;
+  const base = 74 + SCALE[(Math.random() * 5) | 0] + (Math.random() < .4 ? 12 : 0);
+  const notes = big ? [base, base + 7] : [base];
+  notes.forEach((m, k) => {
+    const f = mtof(m), tt = t + k * .09;
+    const out = AC.createGain(); out.gain.value = big ? .14 : .09;
+    const p = AC.createStereoPanner ? AC.createStereoPanner() : null;
+    if (p){ p.pan.value = pan; out.connect(p); p.connect(master); } else out.connect(master);
+    for (const [h, g, d] of [[1,1,4.5],[2.76,.35,2],[5.4,.12,.9]]){
+      const o = AC.createOscillator(); o.type = 'sine'; o.frequency.value = f * h;
+      const e = AC.createGain();
+      e.gain.setValueAtTime(0, tt); e.gain.linearRampToValueAtTime(g, tt + .006);
+      e.gain.exponentialRampToValueAtTime(.0001, tt + d);
+      o.connect(e); e.connect(out); o.start(tt); o.stop(tt + d + .05);
+    }
+  });
+}
+function knotChime(pan){
+  if (!AC || AC.state !== 'running') return;
+  const t = AC.currentTime + .01;
+  const f = mtof(38 + SCALE[(Math.random()*3)|0]);
+  const o = AC.createOscillator(); o.type = 'sine'; o.frequency.value = f;
+  const o2 = AC.createOscillator(); o2.type = 'sine'; o2.frequency.value = f * 1.5;
+  const e = AC.createGain();
+  e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(.18, t + .25);
+  e.gain.exponentialRampToValueAtTime(.0001, t + 3.5);
+  const g2 = AC.createGain(); g2.gain.value = .35;
+  const p = AC.createStereoPanner ? AC.createStereoPanner() : null;
+  o.connect(e); o2.connect(g2); g2.connect(e);
+  if (p){ p.pan.value = pan; e.connect(p); p.connect(master); } else e.connect(master);
+  o.start(t); o2.start(t); o.stop(t + 3.6); o2.stop(t + 3.6);
+}
+
+/* =========================================================
+   来場者（エージェント）
+   ========================================================= */
+function makeAgent(id, kind, x, y){
+  const ag = { id, kind, owner: id, x, y, tx: x, ty: y, vx: 0, vy: 0, speed: 0, ang: 0,
+    present: true, alpha: 0, thread: null, w: 3 * S, dwell: 0, knot: null, knotReady: true,
+    kx: 0, ky: 0, lastEn: -9, lastInput: T, lastColor: -1, born: T, seed: Math.random() * 1000, tt: Math.random() * 100 };
+  agents.set(id, ag);
+  return ag;
+}
+function newThread(ag){
+  let ci;
+  do { ci = (Math.random() * COLORS.length) | 0; } while (ci === ag.lastColor);
+  ag.lastColor = ci;
+  const c = COLORS[ci];
+  const th = { id: ++tidSeq, owner: ag.owner, c, pts: [], cross: [], parity: Math.random() < .5 ? 0 : 1,
+    minY: Infinity, maxY: -Infinity, len: 0, ghost: ag.kind === 'ghost' };
+  threads.push(th);
+  ag.thread = th;
+  labels.push({ txt: c.n + 'の糸', x: ag.x, y: ag.y, t: T, c, ag });
+  return th;
+}
+function endThread(ag){ ag.thread = null; }
+
+function pluck(i, sy, dir, speed, c, ag){
+  const w = warps[i];
+  const amp = Math.min(11, 1.8 + speed * .0055) * S * dir;
+  w.plucks.push({ y: sy, a: amp, t: T });
+  if (w.plucks.length > 3) w.plucks.shift();
+  w.glow = Math.min(1, w.glow + .55 + speed * .0004); w.gc = c;
+  let vel = Math.min(1, .18 + speed / 1700);
+  if (ag.kind === 'ghost') vel *= .38; else if (ag.kind === 'cam') vel *= .7;
+  kotoNote(i, vel, (w.x / W) * 1.6 - .8);
+}
+
+/* 糸を一点進める（ワールド座標） */
+function feed(ag, wx, wy, speed, fixedW){
+  const th = ag.thread || newThread(ag);
+  const p = th.pts, last = p[p.length - 1];
+  const tw = fixedW || (2.2 + 5.2 * Math.exp(-speed / 700)) * S;
+  if (last){
+    const dx = wx - last.x, dy = wy - last.y, d = Math.hypot(dx, dy);
+    if (d < 2.5) return;
+    ag.w += (tw - ag.w) * .3;
+    th.len += d; totalLen += d;
+    // 経糸との交差 = 平織りの上下
+    if (dx !== 0){
+      const lo = Math.min(last.x, wx), hi = Math.max(last.x, wx);
+      let i0 = Math.max(0, Math.ceil((lo - warpX0) / spacing));
+      let i1 = Math.min(warps.length - 1, Math.floor((hi - warpX0) / spacing));
+      const step = dx > 0 ? 1 : -1;
+      let a = dx > 0 ? i0 : i1, b = dx > 0 ? i1 : i0;
+      for (let i = a; dx > 0 ? i <= b : i >= b; i += step){
+        const xi = warpX0 + i * spacing;
+        if (xi === last.x) continue;
+        const t = (xi - last.x) / dx;
+        const y = last.y + t * dy, sy = y - scroll;
+        if (sy < TOP || sy > BOT) continue;
+        const over = ((th.parity++) & 1) === 0;
+        if (over) th.cross.push({ x: xi, y, dx: dx / d, dy: dy / d, w: ag.w });
+        pluck(i, sy, step, speed, th.c, ag);
+      }
+    }
+    // 縁：他の糸との交わり
+    const cx = Math.floor(wx / CELL), cy = Math.floor(wy / CELL), key = cy * 4096 + cx;
+    const e = grid.get(key);
+    if (e && e.tid !== th.id && T - ag.lastEn > .2 && (e.owner !== ag.owner || T - e.t > 1.2)){
+      ag.lastEn = T;
+      spawnEn(wx, wy, th.c, e.c, e.owner !== ag.owner, ag);
+    }
+    grid.set(key, { tid: th.id, owner: ag.owner, t: T, c: th.c });
+  } else {
+    ag.w = tw;
+  }
+  p.push({ x: wx, y: wy, w: ag.w });
+  totalPts++;
+  if (wy < th.minY) th.minY = wy;
+  if (wy > th.maxY) th.maxY = wy;
+}
+
+function spawnEn(wx, wy, c1, c2, big, ag){
+  enCount++;
+  sparks.push({ x: wx, y: wy, t: T, c1, c2, big, kind: 'en' });
+  enDots.push({ x: wx, y: wy, c1, c2, t: T, big });
+  if (big) labels.push({ txt: '縁', x: wx - (ag ? 0 : 0), y: wy - scroll - 22 * S, t: T, c: c2, big: true, world: wy });
+  bell(big, (wx / W) * 1.6 - .8);
+}
+
+function startKnot(ag){
+  const n = [3,5,5,6,7][(Math.random() * 5) | 0];
+  ag.knot = { cx: ag.x, cy: ag.y + scroll, R: (48 + Math.random() * 38) * S, n,
+              th: 0, end: Math.PI * 4, rot: Math.random() * Math.PI * 2, sp: 8 + Math.random() * 3 };
+  ag.kx = ag.knot.cx; ag.ky = ag.knot.cy;
+  ag.knotReady = false; ag.dwell = 0; knotCount++;
+  sparks.push({ x: ag.knot.cx, y: ag.knot.cy, t: T, c1: (ag.thread || newThread(ag)).c, c2: COLORS[7], big: true, kind: 'knot' });
+  knotChime((ag.x / W) * 1.6 - .8);
+}
+function stepKnot(ag, dt){
+  const k = ag.knot;
+  const target = Math.min(k.end, k.th + dt * k.sp);
+  while (k.th < target){
+    k.th = Math.min(target, k.th + .045);
+    const f = 1 - .45 * (k.th / k.end);
+    const r = k.R * f * (.68 + .32 * Math.cos(k.n * k.th));
+    const a = k.th + k.rot;
+    feed(ag, k.cx + Math.cos(a) * r, k.cy + Math.sin(a) * r, 520, 3.4 * S);
+  }
+  if (k.th >= k.end){
+    ag.knot = null;
+    sparks.push({ x: k.cx, y: k.cy, t: T, c1: ag.thread ? ag.thread.c : COLORS[7], c2: COLORS[8], big: true, kind: 'knot2' });
+  }
+}
+
+/* ゴースト：誰もいない時に織り続ける「気配」 */
+function ghostMove(ag, dt){
+  const rate = Math.max(0, .85 + .95 * Math.sin(T * .14 + ag.seed));
+  ag.tt += dt * rate;
+  const s = ag.seed, t = ag.tt;
+  ag.tx = W * (.5 + .43 * Math.sin(t * .37 + s) * Math.cos(t * .13 + s * 1.7) + .04 * Math.sin(t * 1.9 + s));
+  ag.ty = H * (.52 + .34 * Math.sin(t * .27 + s * 2.3) + .05 * Math.sin(t * 1.4 + s * .7));
+}
+function manageGhosts(){
+  const idle = T - lastRealInput;
+  let ghosts = [...agents.values()].filter(a => a.kind === 'ghost' && a.present);
+  const want = idle > 7 && !cutting ? (W > 1100 ? 3 : 2) : 0;
+  if (ghosts.length < want){
+    const lastBorn = ghosts.reduce((m, g) => Math.max(m, g.born), -99);
+    if (T - lastBorn > 2.5){
+      const id = 'ghost' + Math.random().toString(36).slice(2, 7);
+      const g = makeAgent(id, 'ghost', W / 2, H / 2);
+      ghostMove(g, 0); g.x = g.tx; g.y = g.ty;
+    }
+  } else if (ghosts.length > want){
+    for (const g of ghosts) g.present = false;
+  }
+  // ゴーストは時々色を変える
+  for (const g of ghosts) if (g.thread && g.thread.len > 5200 * S && !g.knot) endThread(g);
+}
+
+function updateAgent(ag, dt){
+  if (ag.kind === 'ghost' && ag.present) ghostMove(ag, dt);
+  if (ag.kind === 'mouse') ag.present = T - ag.lastInput < 2.2;
+  if (ag.kind === 'cam') ag.present = T - ag.lastInput < .7;
+  const k = ag.kind === 'cam' ? .16 : ag.kind === 'ghost' ? 1 : .6;
+  const f = Math.min(1, k * dt * 60);
+  const nx = ag.x + (ag.tx - ag.x) * f, ny = ag.y + (ag.ty - ag.y) * f;
+  const ivx = (nx - ag.x) / Math.max(dt, 1e-3), ivy = (ny - ag.y) / Math.max(dt, 1e-3);
+  ag.x = nx; ag.y = ny;
+  ag.vx += (ivx - ag.vx) * .35; ag.vy += (ivy - ag.vy) * .35;
+  ag.speed = Math.hypot(ag.vx, ag.vy);
+  if (ag.speed > 25){
+    const ta = Math.atan2(ag.vy, ag.vx);
+    let d = ta - ag.ang; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2;
+    ag.ang += d * Math.min(1, dt * 10);
+  }
+  const ta = ag.present ? (ag.kind === 'ghost' ? .55 : 1) : 0;
+  ag.alpha += (ta - ag.alpha) * Math.min(1, dt * 4);
+
+  if (!ag.present || cutting){
+    if (!ag.knot) endThread(ag);
+    if (ag.knot && !cutting) stepKnot(ag, dt); else if (cutting) ag.knot = null;
+    return;
+  }
+  if (ag.knot){ stepKnot(ag, dt); return; }
+  feed(ag, ag.x, ag.y + scroll, ag.speed);
+  if (!ag.knotReady && Math.hypot(ag.x - ag.kx, ag.y + scroll - ag.ky) > 80 * S) ag.knotReady = true;
+  if (ag.speed < 28 && ag.knotReady){
+    ag.dwell += dt;
+    if (ag.dwell > .9) startKnot(ag);
+  } else if (ag.speed > 40) ag.dwell = 0;
+}
+
+/* =========================================================
+   入力
+   ========================================================= */
+function realInput(){ lastRealInput = T; }
+cv.addEventListener('pointerdown', e => {
+  initAudio(); realInput();
+  if (e.pointerType === 'mouse') return;
+  const id = 'p' + e.pointerId;
+  const ag = agents.get(id) || makeAgent(id, 'touch', e.clientX, e.clientY);
+  ag.present = true; ag.x = ag.tx = e.clientX; ag.y = ag.ty = e.clientY; ag.lastInput = T;
+});
+addEventListener('pointermove', e => {
+  realInput();
+  const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+  const last = evs.length ? evs[evs.length - 1] : e;
+  if (e.pointerType === 'mouse'){
+    let ag = agents.get('mouse');
+    if (!ag) ag = makeAgent('mouse', 'mouse', last.clientX, last.clientY);
+    if (!ag.present){ ag.x = last.clientX; ag.y = last.clientY; ag.vx = ag.vy = 0; }
+    ag.tx = last.clientX; ag.ty = last.clientY; ag.lastInput = T; ag.present = true;
+  } else {
+    const ag = agents.get('p' + e.pointerId);
+    if (ag && ag.present){ ag.tx = last.clientX; ag.ty = last.clientY; ag.lastInput = T; }
+  }
+});
+const up = e => {
+  if (e.pointerType === 'mouse') return;
+  const ag = agents.get('p' + e.pointerId);
+  if (ag) ag.present = false;
+};
+addEventListener('pointerup', up); addEventListener('pointercancel', up);
+cv.addEventListener('mousedown', () => initAudio());
+
+addEventListener('keydown', e => {
+  initAudio();
+  const k = e.key.toLowerCase();
+  if (k === 'f'){
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.(); else document.exitFullscreen?.();
+  } else if (k === 'h'){ document.body.classList.toggle('hide-ui'); }
+  else if (k === 'c'){ cutCloth(); }
+  else if (k === 's'){ saveCloth(); }
+  else if (k === 'w'){ toggleCam(); }
+});
+
+function cutCloth(){
+  if (cutting || !threads.length) return;
+  cutting = true; cutStart = T;
+  for (const ag of agents.values()){ endThread(ag); ag.knot = null; }
+  labels.push({ txt: '布を断ち、巻き取ります', x: W / 2, y: H / 2, t: T, c: COLORS[7], center: true });
+}
+function saveCloth(){
+  try {
+    cv.toBlob(b => {
+      if (!b) return;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(b);
+      const d = new Date();
+      a.download = `enishi-ori_${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}_${String(d.getHours()).padStart(2,'0')}${String(d.getMinutes()).padStart(2,'0')}.png`;
+      a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    });
+    labels.push({ txt: 'この布を保存しました', x: W / 2, y: H / 2, t: T, c: COLORS[8], center: true });
+  } catch (e) {}
+}
+
+/* ---------- カメラ（任意）：フレーム差分で来場者の動きを検出 ---------- */
+const camW = 64, camH = 48;
+let camOn = false, video = null, camCtx = null, prevLum = null, camSeq = 0, camStream = null;
+const camPrev = document.getElementById('cam'), camPrevCtx = camPrev.getContext('2d');
+async function toggleCam(){
+  if (camOn){
+    camOn = false; document.body.classList.remove('cam-on');
+    camStream && camStream.getTracks().forEach(t => t.stop());
+    for (const ag of agents.values()) if (ag.kind === 'cam') ag.present = false;
+    return;
+  }
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240, facingMode: 'user' }, audio: false });
+    video = document.createElement('video'); video.muted = true; video.playsInline = true;
+    video.srcObject = camStream; await video.play();
+    const c = document.createElement('canvas'); c.width = camW; c.height = camH;
+    camCtx = c.getContext('2d', { willReadFrequently: true });
+    prevLum = null; camOn = true; document.body.classList.add('cam-on');
+    labels.push({ txt: 'カメラ参加：体を動かして糸を運んでください', x: W / 2, y: H / 2, t: T, c: COLORS[4], center: true });
+  } catch (e) {
+    labels.push({ txt: 'カメラを使用できませんでした', x: W / 2, y: H / 2, t: T, c: COLORS[0], center: true });
+  }
+}
+function camStep(){
+  if (!camOn || !video || video.readyState < 2) return;
+  camCtx.save(); camCtx.translate(camW, 0); camCtx.scale(-1, 1);
+  camCtx.drawImage(video, 0, 0, camW, camH); camCtx.restore();
+  const d = camCtx.getImageData(0, 0, camW, camH).data;
+  const N = camW * camH, lum = new Float32Array(N), mask = new Uint8Array(N);
+  for (let i = 0; i < N; i++) lum[i] = d[i*4] * .3 + d[i*4+1] * .59 + d[i*4+2] * .11;
+  if (prevLum) for (let i = 0; i < N; i++) mask[i] = Math.abs(lum[i] - prevLum[i]) > 24 ? 1 : 0;
+  prevLum = lum;
+  // プレビュー
+  camPrevCtx.globalAlpha = 1; camPrevCtx.drawImage(camCtx.canvas, 0, 0, 160, 120);
+  camPrevCtx.fillStyle = 'rgba(4,5,12,.55)'; camPrevCtx.fillRect(0, 0, 160, 120);
+  camPrevCtx.fillStyle = 'rgba(242,170,32,.85)';
+  for (let i = 0; i < N; i++) if (mask[i]) camPrevCtx.fillRect((i % camW) * 2.5, ((i / camW) | 0) * 2.5, 2.5, 2.5);
+  // 連結成分
+  const seen = new Uint8Array(N), blobs = [], stack = [];
+  for (let i = 0; i < N; i++){
+    if (!mask[i] || seen[i]) continue;
+    let sx = 0, sy = 0, n = 0; stack.push(i); seen[i] = 1;
+    while (stack.length){
+      const j = stack.pop(), x = j % camW, y = (j / camW) | 0;
+      sx += x; sy += y; n++;
+      for (const [ox, oy] of [[1,0],[-1,0],[0,1],[0,-1],[2,0],[-2,0],[0,2],[0,-2]]){
+        const xx = x + ox, yy = y + oy;
+        if (xx < 0 || yy < 0 || xx >= camW || yy >= camH) continue;
+        const q = yy * camW + xx;
+        if (mask[q] && !seen[q]){ seen[q] = 1; stack.push(q); }
+      }
+    }
+    if (n >= 6) blobs.push({ x: sx / n / camW, y: sy / n / camH, n });
+  }
+  blobs.sort((a, b) => b.n - a.n);
+  const camAgents = [...agents.values()].filter(a => a.kind === 'cam' && a.present);
+  const used = new Set();
+  for (const b of blobs.slice(0, 4)){
+    const bx = b.x * W, by = b.y * H;
+    let best = null, bd = .28 * Math.max(W, H);
+    for (const a of camAgents){
+      if (used.has(a)) continue;
+      const dd = Math.hypot(a.tx - bx, a.ty - by);
+      if (dd < bd){ bd = dd; best = a; }
+    }
+    if (!best){ best = makeAgent('cam' + (++camSeq), 'cam', bx, by); }
+    used.add(best);
+    best.tx = bx; best.ty = by; best.lastInput = T; best.present = true;
+    realInput();
+  }
+  camPrevCtx.strokeStyle = 'rgba(238,236,228,.9)';
+  for (const a of used){
+    camPrevCtx.beginPath(); camPrevCtx.arc(a.tx / W * 160, a.ty / H * 120, 5, 0, 7); camPrevCtx.stroke();
+  }
+}
+
+/* =========================================================
+   描画
+   ========================================================= */
+function warpDisp(w, y){
+  let d = 0;
+  const L = BOT - TOP, yy = (y - TOP) / L;
+  for (const p of w.plucks){
+    const age = T - p.t;
+    const y0 = Math.min(.98, Math.max(.02, (p.y - TOP) / L));
+    const tri = yy < y0 ? yy / y0 : (1 - yy) / (1 - y0);
+    d += p.a * Math.exp(-age * 2.4) * Math.cos(age * w.om) * tri;
+  }
+  return d;
+}
+function drawWarps(dt){
+  const shadow = new Path2D(), glowList = [];
+  for (const w of warps){
+    w.plucks = w.plucks.filter(p => Math.abs(p.a) * Math.exp(-(T - p.t) * 2.4) > .12);
+    const path = new Path2D();
+    if (!w.plucks.length){
+      path.moveTo(w.x, TOP); path.lineTo(w.x, BOT);
+    } else {
+      const seg = 36;
+      for (let s = 0; s <= seg; s++){
+        const y = TOP + (BOT - TOP) * s / seg, x = w.x + warpDisp(w, y);
+        s ? path.lineTo(x, y) : path.moveTo(x, y);
+      }
+    }
+    w.path = path;
+    shadow.addPath(path);
+    w.glow *= Math.exp(-dt * 2.2);
+    if (w.glow > .02 && w.gc) glowList.push(w);
+  }
+  ctx.lineCap = 'butt';
+  ctx.strokeStyle = 'rgba(2,3,8,.78)'; ctx.lineWidth = Math.max(4, spacing * .27) * S; ctx.stroke(shadow);
+  ctx.strokeStyle = 'rgba(222,212,190,.32)'; ctx.lineWidth = 1.8 * S; ctx.stroke(shadow);
+  ctx.globalCompositeOperation = 'lighter';
+  for (const w of glowList){
+    ctx.strokeStyle = w.gc.a(w.glow * .55); ctx.lineWidth = 4.5 * S; ctx.stroke(w.path);
+    ctx.strokeStyle = w.gc.a(w.glow * .9); ctx.lineWidth = 1.4 * S; ctx.stroke(w.path);
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+const CH = 7;
+function drawThreads(){
+  const top = scroll - 30, bot = scroll + H + 30;
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const th of threads){
+    if (th.maxY < top || th.minY > bot) continue;
+    const p = th.pts, n = p.length;
+    if (n < 2) continue;
+    const alpha = th.ghost ? .82 : 1;
+    ctx.globalAlpha = alpha;
+    for (let a = 0; a < n - 1; a += CH){
+      const b = Math.min(n - 1, a + CH);
+      const ya = p[a].y, yb = p[b].y;
+      if ((ya < top && yb < top) || (ya > bot && yb > bot)) continue;
+      let wsum = 0;
+      for (let k = a; k <= b; k++) wsum += p[k].w;
+      const w = wsum / (b - a + 1);
+      ctx.beginPath();
+      if (a === 0){ ctx.moveTo(p[0].x, p[0].y - scroll); }
+      else ctx.moveTo((p[a-1].x + p[a].x) / 2, (p[a-1].y + p[a].y) / 2 - scroll);
+      for (let k = Math.max(a, 1); k < b; k++){
+        ctx.quadraticCurveTo(p[k].x, p[k].y - scroll, (p[k].x + p[k+1].x) / 2, (p[k].y + p[k+1].y) / 2 - scroll);
+      }
+      if (b === n - 1) ctx.lineTo(p[b].x, p[b].y - scroll);
+      else ctx.lineTo((p[b-1].x + p[b].x) / 2, (p[b-1].y + p[b].y) / 2 - scroll);
+      ctx.strokeStyle = th.c.base; ctx.lineWidth = w; ctx.stroke();
+      // 撚りのハイライト
+      ctx.setLineDash([w * .55, w * 1.05]);
+      ctx.strokeStyle = th.c.hl; ctx.lineWidth = Math.max(.6, w * .38); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+function drawCrossings(){
+  const top = scroll - 20, bot = scroll + H + 20;
+  ctx.lineCap = 'round';
+  for (const th of threads){
+    if (th.maxY < top || th.minY > bot || !th.cross.length) continue;
+    const path = new Path2D(); let wsum = 0, cnt = 0;
+    for (const c of th.cross){
+      if (c.y < top || c.y > bot) continue;
+      const L = Math.min(spacing * .46 / Math.max(Math.abs(c.dx), .22), spacing * 1.4);
+      const sy = c.y - scroll;
+      path.moveTo(c.x - c.dx * L, sy - c.dy * L); path.lineTo(c.x + c.dx * L, sy + c.dy * L);
+      wsum += c.w; cnt++;
+    }
+    if (!cnt) continue;
+    const w = wsum / cnt;
+    ctx.globalAlpha = th.ghost ? .82 : 1;
+    ctx.strokeStyle = 'rgba(0,0,0,.42)'; ctx.lineWidth = w + 2.4 * S; ctx.stroke(path);
+    ctx.strokeStyle = th.c.base; ctx.lineWidth = w; ctx.stroke(path);
+    ctx.strokeStyle = th.c.hl; ctx.lineWidth = Math.max(.6, w * .36); ctx.stroke(path);
+  }
+  ctx.globalAlpha = 1;
+}
+function drawEnDots(){
+  const top = scroll - 20, bot = scroll + H + 20;
+  for (const d of enDots){
+    if (d.y < top || d.y > bot) continue;
+    const x = d.x, y = d.y - scroll, r = (d.big ? 3.4 : 2.4) * S;
+    const pulse = .6 + .4 * Math.sin(T * 2 + d.x * .05);
+    ctx.globalCompositeOperation = 'lighter';
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r * 5);
+    g.addColorStop(0, d.c1.a(.35 * pulse)); g.addColorStop(1, d.c2.a(0));
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r * 5, 0, 7); ctx.fill();
+    ctx.globalCompositeOperation = 'source-over';
+    // 二色の結び：菱形
+    ctx.save(); ctx.translate(x, y); ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = d.c2.base; ctx.fillRect(-r * 1.3, -r * 1.3, r * 2.6, r * 2.6);
+    ctx.fillStyle = d.c1.base; ctx.fillRect(-r * .7, -r * .7, r * 1.4, r * 1.4);
+    ctx.restore();
+  }
+}
+function drawSparks(){
+  ctx.globalCompositeOperation = 'lighter';
+  sparks = sparks.filter(s => T - s.t < 2.2);
+  for (const s of sparks){
+    const age = T - s.t, life = s.kind === 'en' ? (s.big ? 2 : 1.3) : 2.2;
+    if (age > life) continue;
+    const k = age / life, a = 1 - k, x = s.x, y = s.y - scroll;
+    const R = (s.kind === 'en' ? (s.big ? 70 : 34) : 120) * S;
+    const r = 3 + R * (1 - Math.pow(1 - k, 3));
+    ctx.lineWidth = 1.4 * S;
+    ctx.strokeStyle = s.c1.a(a * .85); ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.stroke();
+    ctx.strokeStyle = s.c2.a(a * .6); ctx.beginPath(); ctx.arc(x, y, r * .62, 0, 7); ctx.stroke();
+    const g = ctx.createRadialGradient(x, y, 0, x, y, R * .45);
+    g.addColorStop(0, s.c1.a(a * .55)); g.addColorStop(.4, s.c2.a(a * .2)); g.addColorStop(1, s.c2.a(0));
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, R * .45, 0, 7); ctx.fill();
+    // 放射する糸屑
+    const rays = s.kind === 'en' ? 8 : 12;
+    ctx.strokeStyle = s.c2.a(a * .7); ctx.lineWidth = 1 * S;
+    ctx.beginPath();
+    for (let i = 0; i < rays; i++){
+      const an = i / rays * Math.PI * 2 + s.t;
+      const r0 = r * .8, r1 = r * .8 + 10 * S * a;
+      ctx.moveTo(x + Math.cos(an) * r0, y + Math.sin(an) * r0);
+      ctx.lineTo(x + Math.cos(an) * r1, y + Math.sin(an) * r1);
+    }
+    ctx.stroke();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+function drawShuttles(){
+  for (const ag of agents.values()){
+    if (ag.alpha < .02) continue;
+    const th = ag.thread;
+    const c = th ? th.c : COLORS[ag.lastColor >= 0 ? ag.lastColor : 7];
+    // 張った糸
+    if (th && th.pts.length && !ag.knot){
+      const lp = th.pts[th.pts.length - 1];
+      ctx.globalAlpha = ag.alpha;
+      ctx.strokeStyle = c.base; ctx.lineWidth = Math.max(.8, ag.w * .8); ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(lp.x, lp.y - scroll); ctx.lineTo(ag.x, ag.y); ctx.stroke();
+    }
+    let x = ag.x, y = ag.y, ang = ag.ang;
+    if (ag.knot){
+      const k = ag.knot, f = 1 - .45 * (k.th / k.end);
+      const r = k.R * f * (.68 + .32 * Math.cos(k.n * k.th)), a = k.th + k.rot;
+      x = k.cx + Math.cos(a) * r; y = k.cy + Math.sin(a) * r - scroll; ang = a + Math.PI / 2;
+    }
+    ctx.globalAlpha = ag.alpha;
+    ctx.globalCompositeOperation = 'lighter';
+    const gr = ctx.createRadialGradient(x, y, 0, x, y, 46 * S);
+    gr.addColorStop(0, c.a(.42)); gr.addColorStop(1, c.a(0));
+    ctx.fillStyle = gr; ctx.beginPath(); ctx.arc(x, y, 46 * S, 0, 7); ctx.fill();
+    ctx.globalCompositeOperation = 'source-over';
+    // 杼（シャトル）
+    ctx.save(); ctx.translate(x, y); ctx.rotate(ang); ctx.scale(S, S);
+    const wood = ctx.createLinearGradient(0, -6, 0, 6);
+    wood.addColorStop(0, '#e2c08a'); wood.addColorStop(.5, '#a8794a'); wood.addColorStop(1, '#5a3c22');
+    ctx.fillStyle = wood;
+    ctx.beginPath(); ctx.moveTo(-17, 0); ctx.quadraticCurveTo(-6, -7, 0, -6.5); ctx.quadraticCurveTo(6, -7, 17, 0);
+    ctx.quadraticCurveTo(6, 7, 0, 6.5); ctx.quadraticCurveTo(-6, 7, -17, 0); ctx.fill();
+    ctx.fillStyle = 'rgba(20,12,6,.8)'; ctx.fillRect(-7, -2.6, 14, 5.2);
+    ctx.fillStyle = c.base; ctx.fillRect(-6, -2, 12, 4);
+    ctx.strokeStyle = c.hl; ctx.lineWidth = .8;
+    ctx.beginPath(); for (let i = -5; i <= 5; i += 2){ ctx.moveTo(i, -2); ctx.lineTo(i + 1, 2); } ctx.stroke();
+    ctx.restore();
+    // 結び目を作るためのため（溜め）
+    if (ag.dwell > .15 && !ag.knot && ag.present){
+      const k = Math.min(1, (ag.dwell - .15) / .75);
+      ctx.strokeStyle = c.a(.75); ctx.lineWidth = 1.6 * S; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.arc(ag.x, ag.y, 26 * S, -Math.PI / 2, -Math.PI / 2 + k * Math.PI * 2); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+}
+function drawLabels(){
+  labels = labels.filter(l => T - l.t < (l.center ? 3.2 : 2.4));
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (const l of labels){
+    const age = T - l.t, life = l.center ? 3.2 : 2.4;
+    const a = Math.min(1, age * 3) * (1 - Math.max(0, (age - life * .55) / (life * .45)));
+    let x = l.x, y;
+    if (l.center){ y = l.y; ctx.font = `${Math.round(20 * S)}px "Hiragino Mincho ProN","Yu Mincho",serif`; }
+    else if (l.big){ y = l.world - scroll - 26 * S - age * 14; ctx.font = `${Math.round(26 * S)}px "Hiragino Mincho ProN","Yu Mincho",serif`; }
+    else { if (l.ag){ x = l.ag.x; y = l.ag.y - 34 * S - age * 10; } else y = l.y; ctx.font = `${Math.round(13 * S)}px "Hiragino Mincho ProN","Yu Mincho",serif`; }
+    ctx.globalAlpha = Math.max(0, a);
+    ctx.fillStyle = 'rgba(4,5,12,.6)';
+    ctx.fillText(l.txt, x + 1, y + 1);
+    ctx.fillStyle = l.c.hl.replace('.62)', '.95)');
+    ctx.fillText(l.txt, x, y);
+  }
+  ctx.globalAlpha = 1;
+}
+function drawFrame(){
+  // 巻き取り口（上）と織り前（下）のフェード
+  let g = ctx.createLinearGradient(0, 0, 0, TOP + 110 * S);
+  g.addColorStop(0, 'rgba(4,5,12,1)'); g.addColorStop(.25, 'rgba(4,5,12,.75)'); g.addColorStop(1, 'rgba(4,5,12,0)');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, TOP + 110 * S);
+  g = ctx.createLinearGradient(0, BOT - 30 * S, 0, H);
+  g.addColorStop(0, 'rgba(4,5,12,0)'); g.addColorStop(1, 'rgba(4,5,12,.9)');
+  ctx.fillStyle = g; ctx.fillRect(0, BOT - 30 * S, W, H - BOT + 30 * S);
+  // 機（はた）の梁
+  for (const y of [TOP, BOT]){
+    ctx.strokeStyle = 'rgba(201,169,110,.55)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(warpX0 - spacing * .6, y); ctx.lineTo(W - warpX0 + spacing * .6, y); ctx.stroke();
+    ctx.strokeStyle = 'rgba(201,169,110,.18)';
+    const o = y === TOP ? -5 : 5;
+    ctx.beginPath(); ctx.moveTo(warpX0 - spacing * .6, y + o); ctx.lineTo(W - warpX0 + spacing * .6, y + o); ctx.stroke();
+  }
+  // 経糸の結び（梁の上の小さな点）
+  ctx.fillStyle = 'rgba(201,169,110,.45)';
+  for (const w of warps){ ctx.fillRect(w.x - 1, TOP - 1, 2, 2); ctx.fillRect(w.x - 1, BOT - 1, 2, 2); }
+}
+
+/* ---------- 掃除 ---------- */
+let lastPrune = 0;
+function prune(){
+  const limit = scroll - 40;
+  const active = new Set();
+  for (const ag of agents.values()) if (ag.thread) active.add(ag.thread);
+  if (T - lastPrune > 1){
+    lastPrune = T;
+    threads = threads.filter(th => {
+      const keep = th.maxY > limit || active.has(th);
+      if (!keep) totalPts -= th.pts.length;
+      return keep;
+    });
+    enDots = enDots.filter(d => d.y > limit);
+    const cyLim = Math.floor(limit / CELL);
+    for (const k of grid.keys()) if (Math.floor(k / 4096) < cyLim) grid.delete(k);
+    // 長い糸は古い部分を切り落とす
+    for (const th of threads){
+      if (th.pts.length > 400 && th.pts[0].y < limit){
+        let i = 0; while (i < th.pts.length - 2 && th.pts[i].y < limit) i++;
+        if (i > 20){ th.pts.splice(0, i - 2); totalPts -= (i - 2); }
+        th.cross = th.cross.filter(c => c.y > limit);
+        th.minY = th.pts[0].y;
+      }
+    }
+  }
+  while (totalPts > 34000 && threads.length > 1){
+    const th = threads.shift(); totalPts -= th.pts.length;
+  }
+  for (const [id, ag] of agents){
+    if (!ag.present && ag.alpha < .01 && !ag.knot && ag.kind !== 'mouse') agents.delete(id);
+  }
+}
+
+/* ---------- HUD ---------- */
+const $ = id => document.getElementById(id);
+const HINTS = [
+  '動けば、杼が糸を運び　経糸が鳴る',
+  '立ち止まると、結び目が生まれる',
+  '誰かの糸と交われば、縁が灯る',
+  '布はゆっくり巻き取られ、今日の記憶になる'
+];
+let hintIdx = -1, hintT = -99, lastHud = 0;
+function hud(){
+  if (T - lastHud > .25){
+    lastHud = T;
+    $('sThreads').textContent = tidSeq;
+    $('sLen').textContent = (totalLen / 3800).toFixed(1);
+    $('sKnots').textContent = knotCount;
+    $('sEn').textContent = enCount;
+  }
+  if (T - hintT > 6.5){
+    hintT = T; hintIdx = (hintIdx + 1) % HINTS.length;
+    const h = $('hint'); h.style.opacity = 0;
+    setTimeout(() => { h.textContent = HINTS[hintIdx]; h.style.opacity = .85; }, 1300);
+    setTimeout(() => { if (hintT && T - hintT > 4) {} }, 0);
+  } else if (T - hintT > 5.2){ $('hint').style.opacity = 0; }
+  const idle = T - lastRealInput;
+  $('keys').style.opacity = idle > 12 ? .35 : 1;
+}
+
+/* ---------- メインループ ---------- */
+let prevMs = performance.now();
+function frame(ms){
+  const dt = Math.min(.05, Math.max(.001, (ms - prevMs) / 1000));
+  prevMs = ms; T = ms / 1000;
+
+  const targetV = cutting ? 1500 * S : 9 * S;
+  scrollV += (targetV - scrollV) * Math.min(1, dt * (cutting ? 1.6 : 2));
+  scroll += scrollV * dt;
+  if (cutting && T - cutStart > .8 && threads.every(th => th.maxY < scroll - 40) && enDots.every(d => d.y < scroll - 40)){
+    cutting = false; threads = []; totalPts = 0; enDots = []; grid.clear();
+    labels.push({ txt: '新しい布を織りはじめます', x: W / 2, y: H / 2, t: T, c: COLORS[8], center: true });
+    bell(true, 0);
+  }
+
+  camStep();
+  manageGhosts();
+  for (const ag of agents.values()) updateAgent(ag, dt);
+  prune();
+
+  ctx.drawImage(bg, 0, 0, W, H);
+  drawThreads();
+  drawWarps(dt);
+  drawCrossings();
+  drawEnDots();
+  drawSparks();
+  drawFrame();
+  drawShuttles();
+  drawLabels();
+  hud();
+  requestAnimationFrame(frame);
+}
+T = performance.now() / 1000;
+lastRealInput = T - 4.5; // 数秒後にゴーストが織りはじめる
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
