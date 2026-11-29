@@ -1,0 +1,1174 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>Particle Projector</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+    cursor: default;
+  }
+  canvas#stage {
+    display: block;
+    background: #000;
+  }
+
+  #panel {
+    position: fixed;
+    top: 16px;
+    left: 16px;
+    width: 280px;
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+    background: rgba(20, 20, 24, 0.78);
+    backdrop-filter: blur(10px);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 12px;
+    padding: 16px 18px 20px;
+    color: #eee;
+    font-family: -apple-system, "Hiragino Kaku Gothic ProN", "Segoe UI", sans-serif;
+    font-size: 13px;
+    z-index: 10;
+    transition: opacity 0.3s ease, transform 0.3s ease;
+    user-select: none;
+  }
+  #panel.hidden {
+    opacity: 0;
+    transform: translateX(-16px);
+    pointer-events: none;
+  }
+  #panel h1 {
+    font-size: 13px;
+    font-weight: 600;
+    margin: 0 0 14px;
+    letter-spacing: 0.08em;
+    color: #9ad;
+    text-transform: uppercase;
+  }
+  #panel h2 {
+    font-size: 11px;
+    font-weight: 600;
+    margin: 18px 0 10px;
+    letter-spacing: 0.08em;
+    color: #8bd1ff;
+    text-transform: uppercase;
+    border-top: 1px solid rgba(255,255,255,0.08);
+    padding-top: 12px;
+  }
+  .row {
+    margin-bottom: 12px;
+  }
+  .row label {
+    display: flex;
+    justify-content: space-between;
+    margin-bottom: 4px;
+    color: #cfd6e4;
+  }
+  .row label span.val {
+    color: #8bd1ff;
+    font-variant-numeric: tabular-nums;
+  }
+  input[type="range"] {
+    width: 100%;
+    accent-color: #6fc3ff;
+  }
+  select, input[type="color"], input[type="text"] {
+    width: 100%;
+    background: #1c1d22;
+    color: #eee;
+    border: 1px solid rgba(255,255,255,0.15);
+    border-radius: 6px;
+    padding: 5px 6px;
+    font-size: 13px;
+    box-sizing: border-box;
+  }
+  .mode-row {
+    display: flex;
+    gap: 6px;
+  }
+  .mode-row button {
+    flex: 1;
+    background: #1c1d22;
+    color: #cfd6e4;
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 6px;
+    padding: 6px 2px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .mode-row button.active {
+    background: #2d5a7a;
+    color: #fff;
+    border-color: #6fc3ff;
+  }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .toggle-row input[type="checkbox"] {
+    accent-color: #6fc3ff;
+    width: 16px;
+    height: 16px;
+  }
+  .status-line {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    color: #888;
+    margin-top: 6px;
+  }
+  .small-btn {
+    background: #1c1d22;
+    color: #cfd6e4;
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 11px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .small-btn.on {
+    background: #2d5a7a;
+    color: #fff;
+    border-color: #6fc3ff;
+  }
+  .input-with-btn {
+    display: flex;
+    gap: 6px;
+  }
+  .input-with-btn input { flex: 1; }
+  #camPreview {
+    width: 100%;
+    height: 90px;
+    border-radius: 6px;
+    margin-top: 8px;
+    background: #111;
+    image-rendering: pixelated;
+    display: none;
+  }
+  .hint {
+    margin-top: 14px;
+    font-size: 11px;
+    color: #777;
+    line-height: 1.6;
+    border-top: 1px solid rgba(255,255,255,0.08);
+    padding-top: 10px;
+  }
+  #showPanelBtn {
+    position: fixed;
+    top: 16px;
+    left: 16px;
+    z-index: 9;
+    background: rgba(20,20,24,0.6);
+    color: #8bd1ff;
+    border: 1px solid rgba(255,255,255,0.15);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    display: none;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="stage"></canvas>
+
+<div id="panel">
+  <h1>Particle Control</h1>
+
+  <div class="row">
+    <label>量 Count <span class="val" id="countVal">300</span></label>
+    <input type="range" id="count" min="10" max="2000" step="10" value="300">
+  </div>
+
+  <div class="row">
+    <label>速度 Speed <span class="val" id="speedVal">1.0</span></label>
+    <input type="range" id="speed" min="0" max="5" step="0.1" value="1.0">
+  </div>
+
+  <div class="row">
+    <label>大きさ Size <span class="val" id="sizeVal">4</span></label>
+    <input type="range" id="size" min="0.5" max="30" step="0.5" value="4">
+  </div>
+
+  <div class="row">
+    <label>大きさのばらつき Size variance <span class="val" id="sizeVarVal">0.5</span></label>
+    <input type="range" id="sizeVar" min="0" max="1" step="0.05" value="0.5">
+  </div>
+
+  <div class="row">
+    <label>形 Shape</label>
+    <div class="mode-row" id="shapeButtons">
+      <button data-shape="circle" class="active">●</button>
+      <button data-shape="square">■</button>
+      <button data-shape="triangle">▲</button>
+      <button data-shape="star">★</button>
+      <button data-shape="line">╱</button>
+      <button data-shape="image">🖼</button>
+    </div>
+  </div>
+
+  <div class="row" id="imageUploadRow">
+    <label>画像パーティクル Custom image</label>
+    <div class="input-with-btn">
+      <input type="file" id="imageFile" accept="image/*" style="display:none;">
+      <button class="small-btn" id="imageFileBtn" style="flex:1;">画像をアップロード</button>
+    </div>
+    <div class="status-line">
+      <span id="imageFileStatus">未選択（この間は●で代用）</span>
+    </div>
+    <canvas id="imagePreview" width="60" height="60" style="display:none; margin-top:8px; border-radius:6px; background:#111; border:1px solid rgba(255,255,255,0.12);"></canvas>
+  </div>
+
+  <div class="row">
+    <label>色モード Color mode</label>
+    <select id="colorMode">
+      <option value="rainbow" selected>レインボー（自動変化）</option>
+      <option value="single">単色</option>
+      <option value="gradient">2色グラデーション</option>
+      <option value="white">白（モノクロ）</option>
+    </select>
+  </div>
+
+  <div class="row" id="singleColorRow" style="display:none;">
+    <label>色 Color</label>
+    <input type="color" id="singleColor" value="#6fc3ff">
+  </div>
+
+  <div class="row" id="gradColorRow" style="display:none;">
+    <label>グラデーション色1 / 色2</label>
+    <div class="mode-row">
+      <input type="color" id="gradColor1" value="#ff3cac" style="flex:1">
+      <input type="color" id="gradColor2" value="#2b86c5" style="flex:1">
+    </div>
+  </div>
+
+  <div class="row">
+    <label>動きの種類 Motion</label>
+    <select id="motion">
+      <option value="drift" selected>ドリフト（ゆらゆら漂う）</option>
+      <option value="rise">上昇（蛍・雪の逆）</option>
+      <option value="fall">降下（雪・雨）</option>
+      <option value="swirl">渦巻き</option>
+      <option value="burst">放射（中心から広がる）</option>
+    </select>
+  </div>
+
+  <div class="row toggle-row">
+    <label>軌跡を残す Trail</label>
+    <input type="checkbox" id="trail" checked>
+  </div>
+
+  <div class="row toggle-row">
+    <label>発光 Glow</label>
+    <input type="checkbox" id="glow" checked>
+  </div>
+
+  <div class="row toggle-row">
+    <label>背景 Dark background</label>
+    <input type="checkbox" id="bgDark" checked>
+  </div>
+
+  <h2>インタラクション Interaction</h2>
+
+  <div class="row">
+    <label>反応モード Reaction mode</label>
+    <select id="interactionMode">
+      <option value="repel" selected>反発（避ける）</option>
+      <option value="attract">吸引（寄ってくる）</option>
+      <option value="swirl">渦（巻き込む）</option>
+      <option value="none">無効</option>
+    </select>
+  </div>
+
+  <div class="row">
+    <label>反応の強さ Strength <span class="val" id="interactionStrengthVal">1.2</span></label>
+    <input type="range" id="interactionStrength" min="0" max="4" step="0.1" value="1.2">
+  </div>
+
+  <div class="row">
+    <label>反応の半径 Radius(px) <span class="val" id="interactionRadiusVal">160</span></label>
+    <input type="range" id="interactionRadius" min="30" max="500" step="10" value="160">
+  </div>
+
+  <div class="row toggle-row">
+    <label>マウス / タッチ Mouse</label>
+    <input type="checkbox" id="mouseToggle" checked>
+  </div>
+
+  <div class="row">
+    <div class="toggle-row">
+      <label>カメラで動き検知 Camera</label>
+      <input type="checkbox" id="cameraToggle">
+    </div>
+    <div class="input-with-btn" style="margin-top:6px;">
+      <select id="cameraSelect"><option value="">既定のカメラ</option></select>
+      <button class="small-btn" id="cameraRefreshBtn">更新</button>
+    </div>
+    <div class="status-line">
+      <span id="cameraStatus">停止中</span>
+      <label style="display:flex; align-items:center; gap:4px; font-size:11px; color:#888;">
+        <input type="checkbox" id="camPreviewToggle" style="width:13px;height:13px;accent-color:#6fc3ff;"> プレビュー
+      </label>
+    </div>
+    <canvas id="camPreview" width="48" height="36"></canvas>
+  </div>
+
+  <div class="row">
+    <div class="toggle-row">
+      <label>LiDAR (北陽電機 UST / WebSocket)</label>
+      <input type="checkbox" id="lidarToggle">
+    </div>
+    <div class="input-with-btn" style="margin-top:6px;">
+      <input type="text" id="lidarUrl" value="ws://localhost:8765">
+      <button class="small-btn" id="lidarConnectBtn">接続</button>
+    </div>
+    <div class="status-line"><span id="lidarStatus">未接続</span></div>
+    <div class="row" style="margin-top:8px;">
+      <label>検知範囲 Range(m) <span class="val" id="lidarRangeVal">4</span></label>
+      <input type="range" id="lidarRange" min="1" max="15" step="0.5" value="4">
+    </div>
+    <div class="row">
+      <label>設置向き補正 Rotation(deg) <span class="val" id="lidarRotationVal">0</span></label>
+      <input type="range" id="lidarRotation" min="-180" max="180" step="5" value="0">
+    </div>
+    <div class="toggle-row">
+      <label>左右反転 Flip</label>
+      <input type="checkbox" id="lidarFlip">
+    </div>
+  </div>
+
+  <div class="hint">
+    Hキー: パネルの表示/非表示<br>
+    F: フルスクリーン切替<br>
+    LiDARは北陽電機UST-10LX/20LX等(イーサネット接続)を想定。付属の hokuyo_bridge.py を実行し、WebSocket URLに接続してください。<br>
+    プロジェクター投影時は H を押して暗転させ、Fでフルスクリーン推奨
+  </div>
+</div>
+
+<button id="showPanelBtn">☰ Controls (H)</button>
+
+<script>
+(function () {
+  const canvas = document.getElementById('stage');
+  // alpha:false - no page compositing, lets Edge/Chromium skip alpha blending on the backbuffer
+  // desynchronized:true - lower input latency on GPU-backed canvases (Chromium/Edge + dGPU)
+  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+
+  // Off-screen low-res buffer used to fake "glow" via a single GPU blur pass per frame
+  // instead of ctx.shadowBlur per particle (shadowBlur is not GPU-accelerated in Chromium
+  // and gets very expensive for complex paths like stars or for drawImage of photos).
+  const GLOW_SCALE = 0.5;
+  const glowCanvas = document.createElement('canvas');
+  const glowCtx = glowCanvas.getContext('2d', { alpha: true });
+
+  let W = 0, H = 0;
+  function resize() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+    glowCanvas.width = Math.max(1, Math.round(W * GLOW_SCALE));
+    glowCanvas.height = Math.max(1, Math.round(H * GLOW_SCALE));
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- UI references ----------
+  const el = {
+    panel: document.getElementById('panel'),
+    showBtn: document.getElementById('showPanelBtn'),
+    count: document.getElementById('count'),
+    countVal: document.getElementById('countVal'),
+    speed: document.getElementById('speed'),
+    speedVal: document.getElementById('speedVal'),
+    size: document.getElementById('size'),
+    sizeVal: document.getElementById('sizeVal'),
+    sizeVar: document.getElementById('sizeVar'),
+    sizeVarVal: document.getElementById('sizeVarVal'),
+    colorMode: document.getElementById('colorMode'),
+    singleColorRow: document.getElementById('singleColorRow'),
+    gradColorRow: document.getElementById('gradColorRow'),
+    singleColor: document.getElementById('singleColor'),
+    gradColor1: document.getElementById('gradColor1'),
+    gradColor2: document.getElementById('gradColor2'),
+    motion: document.getElementById('motion'),
+    trail: document.getElementById('trail'),
+    glow: document.getElementById('glow'),
+    bgDark: document.getElementById('bgDark'),
+    shapeButtons: document.getElementById('shapeButtons'),
+    imageFile: document.getElementById('imageFile'),
+    imageFileBtn: document.getElementById('imageFileBtn'),
+    imageFileStatus: document.getElementById('imageFileStatus'),
+    imagePreview: document.getElementById('imagePreview'),
+
+    interactionMode: document.getElementById('interactionMode'),
+    interactionStrength: document.getElementById('interactionStrength'),
+    interactionStrengthVal: document.getElementById('interactionStrengthVal'),
+    interactionRadius: document.getElementById('interactionRadius'),
+    interactionRadiusVal: document.getElementById('interactionRadiusVal'),
+
+    mouseToggle: document.getElementById('mouseToggle'),
+
+    cameraToggle: document.getElementById('cameraToggle'),
+    cameraStatus: document.getElementById('cameraStatus'),
+    camPreviewToggle: document.getElementById('camPreviewToggle'),
+    camPreview: document.getElementById('camPreview'),
+    cameraSelect: document.getElementById('cameraSelect'),
+    cameraRefreshBtn: document.getElementById('cameraRefreshBtn'),
+
+    lidarToggle: document.getElementById('lidarToggle'),
+    lidarUrl: document.getElementById('lidarUrl'),
+    lidarConnectBtn: document.getElementById('lidarConnectBtn'),
+    lidarStatus: document.getElementById('lidarStatus'),
+    lidarRange: document.getElementById('lidarRange'),
+    lidarRangeVal: document.getElementById('lidarRangeVal'),
+    lidarRotation: document.getElementById('lidarRotation'),
+    lidarRotationVal: document.getElementById('lidarRotationVal'),
+    lidarFlip: document.getElementById('lidarFlip'),
+  };
+
+  const state = {
+    count: 300,
+    speed: 1.0,
+    size: 4,
+    sizeVar: 0.5,
+    shape: 'circle',
+    colorMode: 'rainbow',
+    singleColor: '#6fc3ff',
+    gradColor1: '#ff3cac',
+    gradColor2: '#2b86c5',
+    motion: 'drift',
+    trail: true,
+    glow: true,
+    bgDark: true,
+    customImage: null,
+  };
+
+  const interaction = {
+    mode: 'repel',
+    strength: 1.2,
+    radius: 160,
+    mouseEnabled: true,
+    cameraEnabled: false,
+    cameraDeviceId: '',
+    lidarEnabled: false,
+    lidarRangeM: 4,
+    lidarRotationDeg: 0,
+    lidarFlip: false,
+  };
+
+  function hexToRgb(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+  }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function sampleArray(arr, n) {
+    if (arr.length <= n) return arr;
+    const result = [];
+    const step = arr.length / n;
+    for (let i = 0; i < n; i++) result.push(arr[Math.floor(i * step)]);
+    return result;
+  }
+
+  // ---------- Pre-built unit-size shape paths ----------
+  // Built once and reused via ctx.scale(s, s) + ctx.fill(path) per particle, instead of
+  // recomputing trig / re-issuing moveTo/lineTo for every particle on every frame.
+  const trianglePath = new Path2D();
+  trianglePath.moveTo(0, -1 / 1.6);
+  trianglePath.lineTo(1 / 1.8, 1 / 2.2);
+  trianglePath.lineTo(-1 / 1.8, 1 / 2.2);
+  trianglePath.closePath();
+
+  function buildStarPath(spikes, outerR, innerR) {
+    const path = new Path2D();
+    let rot = (Math.PI / 2) * 3;
+    const step = Math.PI / spikes;
+    path.moveTo(0, -outerR);
+    for (let i = 0; i < spikes; i++) {
+      path.lineTo(Math.cos(rot) * outerR, Math.sin(rot) * outerR);
+      rot += step;
+      path.lineTo(Math.cos(rot) * innerR, Math.sin(rot) * innerR);
+      rot += step;
+    }
+    path.lineTo(0, -outerR);
+    path.closePath();
+    return path;
+  }
+  const starPath = buildStarPath(5, 0.5, 0.5 / 4.5);
+
+  // ---------- Particle ----------
+  let hueBase = 0;
+
+  class Particle {
+    constructor() { this.reset(true); }
+
+    reset(initial) {
+      this.x = Math.random() * W;
+      this.y = Math.random() * H;
+      this.hueOffset = Math.random() * 360;
+      this.gradT = Math.random();
+      this.baseSize = (0.4 + Math.random() * 1.0);
+      this.angle = Math.random() * Math.PI * 2;
+      this.spin = (Math.random() - 0.5) * 0.02;
+      this.rotation = Math.random() * Math.PI * 2;
+      this.phase = Math.random() * Math.PI * 2;
+      this.swirlRadius = 40 + Math.random() * Math.min(W, H) * 0.4;
+      this.swirlAngle = Math.random() * Math.PI * 2;
+      this.swirlCenterX = W / 2;
+      this.swirlCenterY = H / 2;
+      this.life = Math.random();
+      this.ix = 0;
+      this.iy = 0;
+
+      const dirAngle = Math.random() * Math.PI * 2;
+      this.vx = Math.cos(dirAngle) * (0.3 + Math.random() * 0.7);
+      this.vy = Math.sin(dirAngle) * (0.3 + Math.random() * 0.7);
+
+      if (!initial && state.motion === 'burst') {
+        this.x = W / 2;
+        this.y = H / 2;
+      }
+    }
+
+    applyForces(influencers) {
+      if (!influencers.length || interaction.mode === 'none') {
+        this.ix *= 0.92;
+        this.iy *= 0.92;
+        return;
+      }
+      let fx = 0, fy = 0;
+      const radius = interaction.radius;
+      const strength = interaction.strength;
+      for (let k = 0; k < influencers.length; k++) {
+        const inf = influencers[k];
+        const dx = this.x - inf.x;
+        const dy = this.y - inf.y;
+        const dist = Math.sqrt(dx * dx + dy * dy) || 0.001;
+        if (dist > radius) continue;
+        const weight = inf.strength !== undefined ? inf.strength : 1;
+        const falloff = (1 - dist / radius) * weight;
+        if (interaction.mode === 'repel') {
+          fx += (dx / dist) * falloff * strength;
+          fy += (dy / dist) * falloff * strength;
+        } else if (interaction.mode === 'attract') {
+          fx -= (dx / dist) * falloff * strength;
+          fy -= (dy / dist) * falloff * strength;
+        } else if (interaction.mode === 'swirl') {
+          fx += (-dy / dist) * falloff * strength;
+          fy += (dx / dist) * falloff * strength;
+        }
+      }
+      this.ix = this.ix * 0.9 + fx * 0.6;
+      this.iy = this.iy * 0.9 + fy * 0.6;
+      const maxV = 28;
+      const mag = Math.hypot(this.ix, this.iy);
+      if (mag > maxV) {
+        this.ix = (this.ix / mag) * maxV;
+        this.iy = (this.iy / mag) * maxV;
+      }
+    }
+
+    step() {
+      const spd = state.speed;
+      this.phase += 0.02 * spd;
+
+      switch (state.motion) {
+        case 'drift':
+          this.x += (this.vx + Math.sin(this.phase) * 0.3) * spd;
+          this.y += (this.vy + Math.cos(this.phase * 0.8) * 0.3) * spd;
+          break;
+        case 'rise':
+          this.x += Math.sin(this.phase) * 0.5 * spd;
+          this.y -= (0.4 + Math.abs(this.vy)) * spd;
+          break;
+        case 'fall':
+          this.x += Math.sin(this.phase) * 0.5 * spd;
+          this.y += (0.4 + Math.abs(this.vy)) * spd;
+          break;
+        case 'swirl':
+          this.swirlAngle += 0.01 * spd * (1 + this.baseSize * 0.2);
+          this.x = this.swirlCenterX + Math.cos(this.swirlAngle) * this.swirlRadius;
+          this.y = this.swirlCenterY + Math.sin(this.swirlAngle) * this.swirlRadius * 0.7;
+          this.swirlRadius -= 0.02 * spd;
+          if (this.swirlRadius < 10) this.swirlRadius = Math.min(W, H) * 0.5;
+          break;
+        case 'burst':
+          this.x += this.vx * spd * 2;
+          this.y += this.vy * spd * 2;
+          this.life -= 0.004 * spd;
+          if (this.life <= 0) this.reset(false);
+          break;
+      }
+
+      // interaction-driven displacement, layered on top of base motion
+      this.x += this.ix;
+      this.y += this.iy;
+
+      this.rotation += this.spin * spd + this.ix * 0.01;
+
+      // wrap around edges (except burst, which resets on life/out-of-bounds)
+      if (state.motion !== 'burst') {
+        const margin = 40;
+        if (this.x < -margin) this.x = W + margin;
+        if (this.x > W + margin) this.x = -margin;
+        if (this.y < -margin) this.y = H + margin;
+        if (this.y > H + margin) this.y = -margin;
+      } else {
+        if (this.x < -20 || this.x > W + 20 || this.y < -20 || this.y > H + 20) {
+          this.reset(false);
+        }
+      }
+    }
+
+    color() {
+      if (state.colorMode === 'white') return '255,255,255';
+      if (state.colorMode === 'single') {
+        const c = hexToRgb(state.singleColor);
+        return `${c.r},${c.g},${c.b}`;
+      }
+      if (state.colorMode === 'gradient') {
+        const c1 = hexToRgb(state.gradColor1);
+        const c2 = hexToRgb(state.gradColor2);
+        const r = Math.round(lerp(c1.r, c2.r, this.gradT));
+        const g = Math.round(lerp(c1.g, c2.g, this.gradT));
+        const b = Math.round(lerp(c1.b, c2.b, this.gradT));
+        return `${r},${g},${b}`;
+      }
+      // rainbow
+      const hue = (hueBase + this.hueOffset) % 360;
+      const { r, g, b } = hslToRgb(hue / 360, 0.7, 0.6);
+      return `${r},${g},${b}`;
+    }
+
+    // targetCtx lets the same draw logic paint either the sharp main canvas or the
+    // soft glow buffer; no ctx.shadowBlur is used anywhere (see frame() for the glow pass).
+    draw(targetCtx) {
+      const s = Math.max(0.3, state.size * (1 - state.sizeVar * 0.5 + this.baseSize * state.sizeVar * 0.5));
+      const col = this.color();
+      const alpha = state.motion === 'burst' ? Math.max(0, this.life) : 1;
+
+      targetCtx.save();
+      targetCtx.translate(this.x, this.y);
+      targetCtx.rotate(this.rotation);
+      targetCtx.globalAlpha = alpha;
+      targetCtx.fillStyle = `rgb(${col})`;
+      targetCtx.strokeStyle = `rgb(${col})`;
+
+      switch (state.shape) {
+        case 'circle':
+          targetCtx.beginPath();
+          targetCtx.arc(0, 0, s / 2, 0, Math.PI * 2);
+          targetCtx.fill();
+          break;
+        case 'square':
+          targetCtx.fillRect(-s / 2, -s / 2, s, s);
+          break;
+        case 'triangle':
+          targetCtx.scale(s, s);
+          targetCtx.fill(trianglePath);
+          break;
+        case 'star':
+          targetCtx.scale(s, s);
+          targetCtx.fill(starPath);
+          break;
+        case 'line':
+          targetCtx.lineWidth = Math.max(1, s / 5);
+          targetCtx.beginPath();
+          targetCtx.moveTo(-s, 0);
+          targetCtx.lineTo(s, 0);
+          targetCtx.stroke();
+          break;
+        case 'image':
+          if (state.customImage) {
+            const img = state.customImage;
+            const aspect = img.width / img.height || 1;
+            let w = s, h = s;
+            if (aspect >= 1) h = s / aspect; else w = s * aspect;
+            targetCtx.drawImage(img, -w / 2, -h / 2, w, h);
+          } else {
+            targetCtx.beginPath();
+            targetCtx.arc(0, 0, s / 2, 0, Math.PI * 2);
+            targetCtx.fill();
+          }
+          break;
+      }
+      targetCtx.restore();
+    }
+  }
+
+  function hslToRgb(h, s, l) {
+    let r, g, b;
+    if (s === 0) {
+      r = g = b = l;
+    } else {
+      const hue2rgb = (p, q, t) => {
+        if (t < 0) t += 1;
+        if (t > 1) t -= 1;
+        if (t < 1 / 6) return p + (q - p) * 6 * t;
+        if (t < 1 / 2) return q;
+        if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+        return p;
+      };
+      const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+      const p = 2 * l - q;
+      r = hue2rgb(p, q, h + 1 / 3);
+      g = hue2rgb(p, q, h);
+      b = hue2rgb(p, q, h - 1 / 3);
+    }
+    return { r: Math.round(r * 255), g: Math.round(g * 255), b: Math.round(b * 255) };
+  }
+
+  // ---------- Particle pool management ----------
+  let particles = [];
+  function syncParticleCount() {
+    const target = state.count;
+    if (particles.length < target) {
+      while (particles.length < target) particles.push(new Particle());
+    } else if (particles.length > target) {
+      particles.length = target;
+    }
+  }
+  syncParticleCount();
+
+  // ================= Interaction sources =================
+
+  // ---- Mouse / touch ----
+  const mouseState = { x: 0, y: 0, active: false, lastMove: 0 };
+  canvas.addEventListener('mousemove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    mouseState.x = e.clientX - rect.left;
+    mouseState.y = e.clientY - rect.top;
+    mouseState.active = true;
+    mouseState.lastMove = performance.now();
+  });
+  canvas.addEventListener('mouseleave', () => { mouseState.active = false; });
+  canvas.addEventListener('touchmove', (e) => {
+    if (e.touches.length) {
+      const rect = canvas.getBoundingClientRect();
+      mouseState.x = e.touches[0].clientX - rect.left;
+      mouseState.y = e.touches[0].clientY - rect.top;
+      mouseState.active = true;
+      mouseState.lastMove = performance.now();
+    }
+  }, { passive: true });
+
+  // ---- Camera motion detection ----
+  const camVideo = document.createElement('video');
+  camVideo.autoplay = true;
+  camVideo.muted = true;
+  camVideo.playsInline = true;
+  camVideo.style.display = 'none';
+  document.body.appendChild(camVideo);
+
+  const CAM_W = 48, CAM_H = 36;
+  const camCanvas = el.camPreview; // reuse visible preview canvas as the processing buffer
+  camCanvas.width = CAM_W;
+  camCanvas.height = CAM_H;
+  const camCtx = camCanvas.getContext('2d', { willReadFrequently: true });
+
+  let prevFrameData = null;
+  let cameraStream = null;
+  let cameraBlobs = [];
+
+  async function refreshCameraList() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cams = devices.filter((d) => d.kind === 'videoinput');
+      const prevSelection = el.cameraSelect.value;
+      el.cameraSelect.innerHTML = '<option value="">既定のカメラ</option>';
+      cams.forEach((d, i) => {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        opt.textContent = d.label || `カメラ ${i + 1}`;
+        el.cameraSelect.appendChild(opt);
+      });
+      const keep = interaction.cameraDeviceId || prevSelection;
+      if (keep && cams.some((d) => d.deviceId === keep)) {
+        el.cameraSelect.value = keep;
+      }
+    } catch (e) { /* enumeration not available */ }
+  }
+
+  async function startCamera() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      el.cameraStatus.textContent = 'このブラウザ/接続ではカメラ不可（https または localhost で開いてください）';
+      el.cameraStatus.style.color = '#ff6b6b';
+      interaction.cameraEnabled = false;
+      el.cameraToggle.checked = false;
+      return;
+    }
+    if (cameraStream) {
+      cameraStream.getTracks().forEach((t) => t.stop());
+      cameraStream = null;
+    }
+    try {
+      const videoConstraints = interaction.cameraDeviceId
+        ? { deviceId: { exact: interaction.cameraDeviceId }, width: 320, height: 240 }
+        : { width: 320, height: 240 };
+      cameraStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+      camVideo.srcObject = cameraStream;
+      await camVideo.play();
+      el.cameraStatus.textContent = '接続済み';
+      el.cameraStatus.style.color = '#6fffa0';
+      refreshCameraList();
+    } catch (err) {
+      el.cameraStatus.textContent = 'エラー: ' + err.message;
+      el.cameraStatus.style.color = '#ff6b6b';
+      interaction.cameraEnabled = false;
+      el.cameraToggle.checked = false;
+    }
+  }
+  function stopCamera() {
+    if (cameraStream) {
+      cameraStream.getTracks().forEach((t) => t.stop());
+      cameraStream = null;
+    }
+    prevFrameData = null;
+    cameraBlobs = [];
+    el.cameraStatus.textContent = '停止中';
+    el.cameraStatus.style.color = '#888';
+  }
+
+  function updateCameraMotion() {
+    if (!cameraStream || camVideo.readyState < 2) return;
+    camCtx.save();
+    camCtx.translate(CAM_W, 0);
+    camCtx.scale(-1, 1); // mirror, so moving right on screen = moving right in front of camera
+    camCtx.drawImage(camVideo, 0, 0, CAM_W, CAM_H);
+    camCtx.restore();
+
+    const frame = camCtx.getImageData(0, 0, CAM_W, CAM_H);
+    const data = frame.data;
+    const blobs = [];
+
+    if (prevFrameData) {
+      const threshold = 28;
+      const cellW = W / CAM_W;
+      const cellH = H / CAM_H;
+      for (let i = 0; i < data.length; i += 4) {
+        const lum = (data[i] + data[i + 1] + data[i + 2]) / 3;
+        const prevLum = (prevFrameData[i] + prevFrameData[i + 1] + prevFrameData[i + 2]) / 3;
+        const diff = Math.abs(lum - prevLum);
+        if (diff > threshold) {
+          const idx = i / 4;
+          const cx = idx % CAM_W;
+          const cy = Math.floor(idx / CAM_W);
+          blobs.push({
+            x: cx * cellW + cellW / 2,
+            y: cy * cellH + cellH / 2,
+            strength: Math.min(1.5, diff / 60),
+          });
+        }
+      }
+    }
+    prevFrameData = data;
+    cameraBlobs = blobs.length > 150 ? sampleArray(blobs, 150) : blobs;
+  }
+
+  el.cameraToggle.addEventListener('change', () => {
+    interaction.cameraEnabled = el.cameraToggle.checked;
+    if (interaction.cameraEnabled) startCamera();
+    else stopCamera();
+  });
+  el.camPreviewToggle.addEventListener('change', () => {
+    camCanvas.style.display = el.camPreviewToggle.checked ? 'block' : 'none';
+  });
+  el.cameraSelect.addEventListener('change', () => {
+    interaction.cameraDeviceId = el.cameraSelect.value;
+    if (interaction.cameraEnabled) startCamera();
+  });
+  el.cameraRefreshBtn.addEventListener('click', () => { refreshCameraList(); });
+  refreshCameraList();
+
+  // ---- LiDAR via WebSocket bridge ----
+  let lidarSocket = null;
+  let lidarPoints = [];
+
+  function setLidarStatus(text, color) {
+    el.lidarStatus.textContent = text;
+    el.lidarStatus.style.color = color;
+  }
+
+  function mapLidarPoints(points) {
+    const pxPerMeter = Math.min(W, H) / (interaction.lidarRangeM * 2 || 8);
+    const rot = (interaction.lidarRotationDeg * Math.PI) / 180;
+    const flip = interaction.lidarFlip ? -1 : 1;
+    const out = [];
+    const step = points.length > 220 ? Math.ceil(points.length / 220) : 1;
+    for (let i = 0; i < points.length; i += step) {
+      const pt = points[i];
+      if (!pt || !pt.d || pt.d <= 0) continue;
+      const angle = pt.a + rot;
+      const distM = pt.d / 1000;
+      const lx = Math.sin(angle) * distM * flip;
+      const ly = Math.cos(angle) * distM;
+      out.push({
+        x: W / 2 + lx * pxPerMeter,
+        y: H - ly * pxPerMeter,
+        strength: 1.0,
+      });
+    }
+    return out;
+  }
+
+  function connectLidar(url) {
+    let hadError = false;
+    try {
+      lidarSocket = new WebSocket(url);
+      setLidarStatus('接続中...', '#ddb84f');
+      lidarSocket.onopen = () => { hadError = false; setLidarStatus('接続済み', '#6fffa0'); };
+      lidarSocket.onclose = () => {
+        setLidarStatus(hadError ? 'エラー（ブリッジ未起動?）' : '切断', hadError ? '#ff6b6b' : '#888');
+        lidarPoints = [];
+        el.lidarConnectBtn.textContent = '接続';
+        el.lidarConnectBtn.classList.remove('on');
+      };
+      lidarSocket.onerror = () => { hadError = true; setLidarStatus('エラー（ブリッジ未起動?）', '#ff6b6b'); };
+      lidarSocket.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'lidar' && Array.isArray(msg.points)) {
+            lidarPoints = mapLidarPoints(msg.points);
+          }
+        } catch (e) { /* ignore malformed frame */ }
+      };
+    } catch (e) {
+      setLidarStatus('エラー: ' + e.message, '#ff6b6b');
+    }
+  }
+  function disconnectLidar() {
+    if (lidarSocket) {
+      lidarSocket.onclose = null;
+      lidarSocket.close();
+      lidarSocket = null;
+    }
+    lidarPoints = [];
+    setLidarStatus('未接続', '#888');
+  }
+
+  el.lidarToggle.addEventListener('change', () => {
+    interaction.lidarEnabled = el.lidarToggle.checked;
+  });
+  el.lidarConnectBtn.addEventListener('click', () => {
+    if (lidarSocket) {
+      disconnectLidar();
+      el.lidarConnectBtn.textContent = '接続';
+      el.lidarConnectBtn.classList.remove('on');
+    } else {
+      connectLidar(el.lidarUrl.value.trim());
+      el.lidarConnectBtn.textContent = '切断';
+      el.lidarConnectBtn.classList.add('on');
+      interaction.lidarEnabled = true;
+      el.lidarToggle.checked = true;
+    }
+  });
+
+  function buildInfluencers() {
+    const list = [];
+    if (interaction.mouseEnabled) {
+      if (mouseState.active && performance.now() - mouseState.lastMove > 1500) {
+        mouseState.active = false;
+      }
+      if (mouseState.active) list.push({ x: mouseState.x, y: mouseState.y, strength: 1.2 });
+    }
+    if (interaction.cameraEnabled && cameraBlobs.length) list.push(...cameraBlobs);
+    if (interaction.lidarEnabled && lidarPoints.length) list.push(...lidarPoints);
+    return list.length > 260 ? sampleArray(list, 260) : list;
+  }
+
+  // ---------- Animation loop ----------
+  function frame() {
+    hueBase = (hueBase + 0.3) % 360;
+
+    if (interaction.cameraEnabled) updateCameraMotion();
+
+    if (state.trail) {
+      ctx.fillStyle = state.bgDark ? 'rgba(0,0,0,0.12)' : 'rgba(255,255,255,0.12)';
+      ctx.fillRect(0, 0, W, H);
+    } else {
+      ctx.fillStyle = state.bgDark ? '#000' : '#fff';
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    const influencers = buildInfluencers();
+
+    if (state.glow) {
+      // reset transform before clearing, then re-apply the half-res scale for this frame's draws
+      glowCtx.setTransform(1, 0, 0, 1, 0, 0);
+      glowCtx.clearRect(0, 0, glowCanvas.width, glowCanvas.height);
+      glowCtx.scale(GLOW_SCALE, GLOW_SCALE);
+    }
+
+    for (const p of particles) {
+      p.applyForces(influencers);
+      p.step();
+      p.draw(ctx);
+      if (state.glow) p.draw(glowCtx);
+    }
+
+    if (state.glow) {
+      // one GPU-accelerated blur + additive composite per frame, independent of shape/particle count
+      ctx.save();
+      ctx.filter = 'blur(6px)';
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.drawImage(glowCanvas, 0, 0, W, H);
+      ctx.restore();
+    }
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  // ---------- UI wiring ----------
+  el.count.addEventListener('input', () => {
+    state.count = parseInt(el.count.value, 10);
+    el.countVal.textContent = state.count;
+    syncParticleCount();
+  });
+  el.speed.addEventListener('input', () => {
+    state.speed = parseFloat(el.speed.value);
+    el.speedVal.textContent = state.speed.toFixed(1);
+  });
+  el.size.addEventListener('input', () => {
+    state.size = parseFloat(el.size.value);
+    el.sizeVal.textContent = state.size;
+  });
+  el.sizeVar.addEventListener('input', () => {
+    state.sizeVar = parseFloat(el.sizeVar.value);
+    el.sizeVarVal.textContent = state.sizeVar.toFixed(2);
+  });
+
+  el.shapeButtons.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-shape]');
+    if (!btn) return;
+    state.shape = btn.dataset.shape;
+    [...el.shapeButtons.children].forEach((b) => b.classList.toggle('active', b === btn));
+    if (btn.dataset.shape === 'image' && !state.customImage) {
+      el.imageFile.click();
+    }
+  });
+
+  function setActiveShapeButton(shape) {
+    [...el.shapeButtons.children].forEach((b) => b.classList.toggle('active', b.dataset.shape === shape));
+  }
+
+  el.imageFileBtn.addEventListener('click', () => el.imageFile.click());
+  el.imageFile.addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      // Cap the source bitmap size so drawImage stays cheap at 2000 particles/frame,
+      // regardless of how large the original photo was.
+      const MAX_DIM = 256;
+      let source = img;
+      if (img.width > MAX_DIM || img.height > MAX_DIM) {
+        const scaleDown = MAX_DIM / Math.max(img.width, img.height);
+        const rw = Math.max(1, Math.round(img.width * scaleDown));
+        const rh = Math.max(1, Math.round(img.height * scaleDown));
+        const off = document.createElement('canvas');
+        off.width = rw;
+        off.height = rh;
+        off.getContext('2d').drawImage(img, 0, 0, rw, rh);
+        source = off; // an offscreen canvas works as a drawImage source too, with .width/.height
+      }
+      state.customImage = source;
+      state.shape = 'image';
+      setActiveShapeButton('image');
+      el.imageFileStatus.textContent = file.name;
+      el.imagePreview.style.display = 'block';
+      const pctx = el.imagePreview.getContext('2d');
+      pctx.clearRect(0, 0, 60, 60);
+      const scale = Math.min(60 / source.width, 60 / source.height);
+      const w = source.width * scale, h = source.height * scale;
+      pctx.drawImage(source, (60 - w) / 2, (60 - h) / 2, w, h);
+      URL.revokeObjectURL(url);
+    };
+    img.onerror = () => {
+      el.imageFileStatus.textContent = '読み込みに失敗しました';
+    };
+    img.src = url;
+  });
+
+  function updateColorRows() {
+    el.singleColorRow.style.display = state.colorMode === 'single' ? '' : 'none';
+    el.gradColorRow.style.display = state.colorMode === 'gradient' ? '' : 'none';
+  }
+  el.colorMode.addEventListener('change', () => {
+    state.colorMode = el.colorMode.value;
+    updateColorRows();
+  });
+  el.singleColor.addEventListener('input', () => { state.singleColor = el.singleColor.value; });
+  el.gradColor1.addEventListener('input', () => { state.gradColor1 = el.gradColor1.value; });
+  el.gradColor2.addEventListener('input', () => { state.gradColor2 = el.gradColor2.value; });
+
+  el.motion.addEventListener('change', () => {
+    state.motion = el.motion.value;
+    if (state.motion === 'swirl') {
+      particles.forEach((p) => {
+        p.swirlCenterX = W / 2;
+        p.swirlCenterY = H / 2;
+        p.swirlRadius = 10 + Math.random() * Math.min(W, H) * 0.5;
+      });
+    }
+  });
+
+  el.trail.addEventListener('change', () => { state.trail = el.trail.checked; });
+  el.glow.addEventListener('change', () => { state.glow = el.glow.checked; });
+  el.bgDark.addEventListener('change', () => { state.bgDark = el.bgDark.checked; });
+
+  el.interactionMode.addEventListener('change', () => { interaction.mode = el.interactionMode.value; });
+  el.interactionStrength.addEventListener('input', () => {
+    interaction.strength = parseFloat(el.interactionStrength.value);
+    el.interactionStrengthVal.textContent = interaction.strength.toFixed(1);
+  });
+  el.interactionRadius.addEventListener('input', () => {
+    interaction.radius = parseFloat(el.interactionRadius.value);
+    el.interactionRadiusVal.textContent = interaction.radius;
+  });
+  el.mouseToggle.addEventListener('change', () => { interaction.mouseEnabled = el.mouseToggle.checked; });
+
+  el.lidarRange.addEventListener('input', () => {
+    interaction.lidarRangeM = parseFloat(el.lidarRange.value);
+    el.lidarRangeVal.textContent = interaction.lidarRangeM;
+  });
+  el.lidarRotation.addEventListener('input', () => {
+    interaction.lidarRotationDeg = parseFloat(el.lidarRotation.value);
+    el.lidarRotationVal.textContent = interaction.lidarRotationDeg;
+  });
+  el.lidarFlip.addEventListener('change', () => { interaction.lidarFlip = el.lidarFlip.checked; });
+
+  // ---------- Panel toggle & fullscreen ----------
+  let panelVisible = true;
+  function togglePanel() {
+    panelVisible = !panelVisible;
+    el.panel.classList.toggle('hidden', !panelVisible);
+    el.showBtn.style.display = panelVisible ? 'none' : 'block';
+  }
+  el.showBtn.addEventListener('click', togglePanel);
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'h' || e.key === 'H') togglePanel();
+    if (e.key === 'f' || e.key === 'F') {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen().catch(() => {});
+      } else {
+        document.exitFullscreen().catch(() => {});
+      }
+    }
+  });
+
+  updateColorRows();
+})();
+</script>
+</body>
+</html>
