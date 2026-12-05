@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>臨界線 — The Critical Line</title>
+<style>
+  html,body{margin:0;height:100%;background:#03050a;overflow:hidden;cursor:none;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  canvas{display:block;position:fixed;inset:0;width:100vw;height:100vh;touch-action:none}
+  .ui{position:fixed;pointer-events:none;color:#cfe6ff;
+    font-family:"Hiragino Mincho ProN","Yu Mincho","Noto Serif JP",serif;letter-spacing:.1em}
+  #title{inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    transition:opacity 3.5s ease;text-shadow:0 0 24px rgba(140,190,255,.4)}
+  #title h1{margin:0;font-weight:300;font-size:clamp(26px,5vw,58px);letter-spacing:.5em;padding-left:.5em}
+  #title p{margin:.9em 0 0;font-size:clamp(10px,1.2vw,14px);opacity:.55;letter-spacing:.35em;
+    font-family:"Helvetica Neue",Arial,sans-serif;font-weight:200}
+  #title .eq{margin-top:1.4em;font-size:clamp(14px,1.8vw,20px);opacity:.75;letter-spacing:.15em;
+    font-family:Georgia,"Times New Roman",serif}
+  #hud{left:22px;top:20px;font-size:12px;line-height:2;opacity:0;transition:opacity 1s ease;
+    font-family:"SF Mono",Menlo,Consolas,monospace;letter-spacing:.05em;color:#9fc3e8}
+  #hud b{color:#ffe3a6;font-weight:400}
+  #sigma-warn{color:#ff8a6b}
+  #hint{left:0;right:0;bottom:4.2vh;text-align:center;font-size:clamp(10px,1.1vw,13px);
+    opacity:0;transition:opacity 2.5s ease;color:#9fc3e8;letter-spacing:.3em;
+    font-family:"Helvetica Neue",Arial,sans-serif;font-weight:200}
+  #hint b{color:#ffe3a6}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div class="ui" id="title">
+  <h1>臨界 線</h1>
+  <p>THE CRITICAL LINE — RIEMANN HYPOTHESIS</p>
+  <p class="eq">ζ(s) = 0 ⟹ Re(s) = 1/2 ?</p>
+</div>
+
+<div class="ui" id="hud"></div>
+
+<div class="ui" id="hint">
+  左右 — 零点の実部をずらす&nbsp;&nbsp;·&nbsp;&nbsp;上下 — 足し合わせる零点の数&nbsp;&nbsp;·&nbsp;&nbsp;<b>離す</b> — 自動進行へ&nbsp;&nbsp;·&nbsp;&nbsp;F 全画面&nbsp;&nbsp;H 表示切替
+</div>
+
+<script>
+(() => {
+'use strict';
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d', { alpha: false });
+const $title = document.getElementById('title');
+const $hud = document.getElementById('hud');
+const $hint = document.getElementById('hint');
+
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+addEventListener('resize', resize); resize();
+
+/* ------------------------------------------------------------------
+   The first known non-trivial zeros of zeta(s), s = 1/2 + i*t
+   (public, well-documented constants — not simulated).
+------------------------------------------------------------------ */
+const ZEROS = [
+  14.134725142, 21.022039639, 25.010857580, 30.424876126, 32.935061588,
+  37.586178159, 40.918719012, 43.327073281, 48.005150881, 49.773832478,
+  52.970321478, 56.446247697, 59.347044003, 60.831778525, 65.112544048,
+  67.079810529, 69.546401711, 72.067157674, 75.704690699, 77.144840069,
+  79.337375020, 82.910380854, 84.735492981, 87.425274613, 88.809111208,
+  92.491899271, 94.651344041, 95.870634228, 98.831194218, 101.317851006,
+  103.725538040, 105.446623052, 107.168611184, 111.029535543, 111.874659177,
+  114.320220915, 116.226680321, 118.790782866, 121.370125002, 122.946829294,
+];
+// precompute weight (1/|rho|) and phase (arg(rho)) for each zero at Re=0.5
+const ZW = ZEROS.map(t => ({
+  t,
+  w: 1 / Math.hypot(0.5, t),
+  phase: Math.atan2(t, 0.5),
+}));
+
+function primesUpTo(n) {
+  const sieve = new Uint8Array(n + 1);
+  const out = [];
+  for (let i = 2; i <= n; i++) {
+    if (!sieve[i]) { out.push(i); for (let j = i * i; j <= n; j += i) sieve[j] = 1; }
+  }
+  return out;
+}
+const PRIMES = primesUpTo(150);
+const X_MIN = 2, X_MAX = 150;
+
+// signal(x, sigma): the oscillatory correction term from Riemann's explicit
+// formula, Re( sum over zeros of x^rho / rho ), generalised to an
+// arbitrary hypothetical real part `sigma` instead of the true 1/2.
+// At sigma = 0.5 this is the real, literal explicit-formula term; moving
+// sigma away from 0.5 is the "what if a zero left the critical line" toy —
+// and correctly grows/shrinks like x^(sigma-0.5), which is exactly the
+// real consequence RH rules out.
+function signal(x, sigma, chaos, nUse) {
+  const lnx = Math.log(x);
+  const envelope = Math.pow(x, sigma - 0.5);
+  let s = 0;
+  const n = Math.min(nUse, ZW.length);
+  for (let i = 0; i < n; i++) {
+    const z = ZW[i];
+    s += z.w * Math.cos(z.t * lnx - z.phase + chaos * (i % 7 - 3) * 0.35);
+  }
+  return s * envelope;
+}
+// the single term just contributed by one zero alone, for the "what was
+// just added" highlight trace
+function singleTerm(x, sigma, i) {
+  const z = ZW[i];
+  const lnx = Math.log(x);
+  return z.w * Math.cos(z.t * lnx - z.phase) * Math.pow(x, sigma - 0.5);
+}
+
+/* ------------------------------------------------------------------
+   Interaction: pointer x maps to a deviation of the critical line's
+   "effective sigma" away from 0.5. No input -> gentle autonomous breathing.
+------------------------------------------------------------------ */
+const state = { nx: 0, ny: 0.5, active: false, lastMove: -1e9, down: false };
+let ghostPhase = Math.random() * Math.PI * 2;
+let ghostNPhase = Math.random() * Math.PI * 2;
+let sigmaSmooth = 0.5;
+let snapFlash = 0;
+let nSmooth = ZW.length;          // current (smoothed) count of zeros summed
+let nDisplayed = ZW.length;       // last integer N actually shown, for edge-detecting "just added"
+let justAddedAt = -1e9;           // timestamp a new zero term was added, for the highlight trace
+let justAddedIdx = -1;
+
+function pointerNX(clientX) { return clamp(clientX / W * 2 - 1, -1, 1); }
+function pointerNY(clientY) { return clamp(clientY / H, 0, 1); }
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+
+cv.addEventListener('pointermove', e => {
+  state.nx = pointerNX(e.clientX); state.ny = pointerNY(e.clientY); state.active = true; state.lastMove = performance.now();
+  touchInput();
+});
+cv.addEventListener('pointerdown', e => {
+  state.down = true; state.nx = pointerNX(e.clientX); state.ny = pointerNY(e.clientY); state.active = true; state.lastMove = performance.now();
+  touchInput();
+});
+addEventListener('pointerup', () => { state.down = false; });
+cv.addEventListener('pointerleave', () => { state.active = false; });
+
+let interacted = false;
+function touchInput() {
+  if (!interacted) { interacted = true; $hud.style.opacity = 1; setTimeout(() => $hint.style.opacity = 0, 6000); }
+}
+
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === 'f') { if (!document.fullscreenElement) document.documentElement.requestFullscreen?.(); else document.exitFullscreen?.(); }
+  else if (k === 'h') {
+    const vis = $hud.style.display !== 'none';
+    $hud.style.display = vis ? 'none' : 'block';
+    $hint.style.display = vis ? 'none' : 'block';
+  }
+});
+
+setTimeout(() => { $title.style.opacity = 0; }, 6500);
+
+/* ------------------------------------------------------------------
+   Render
+------------------------------------------------------------------ */
+let t0 = performance.now();
+let lastSnapState = true;
+
+function frame(now) {
+  const t = (now - t0) / 1000;
+  const idle = now - state.lastMove > 1400;
+  ghostPhase += 0.0035;
+  ghostNPhase += 0.003;
+
+  // target horizontal deviation in [-1,1]; idle = tiny autonomous breathing
+  let targetNX = idle ? Math.sin(ghostPhase) * 0.035 : state.nx;
+  sigmaSmooth += (targetNX - sigmaSmooth) * 0.06;
+
+  // target zero-count N: pointer Y scrubs it (top = few terms, bottom = all
+  // terms); idle = slow autonomous build-up/collapse so the piece keeps
+  // "deriving itself" when nobody is touching it.
+  const mid = (1 + ZW.length) / 2, amp = (ZW.length - 1) / 2;
+  const targetNRaw = idle ? mid + amp * Math.sin(ghostNPhase) : 1 + state.ny * (ZW.length - 1);
+  nSmooth += (targetNRaw - nSmooth) * 0.08;
+  const nUse = clamp(Math.round(nSmooth), 1, ZW.length);
+  if (nUse !== nDisplayed) {
+    justAddedIdx = Math.max(nUse, nDisplayed) - 1;  // the zero term that just crossed in or out
+    justAddedAt = t;
+    nDisplayed = nUse;
+  }
+
+  const deviation = sigmaSmooth;               // -1..1
+  const sigma = 0.5 + deviation * 0.22;         // real part shown, 0.28..0.72
+  const onLine = Math.abs(deviation) < 0.05;
+  if (onLine && !lastSnapState) snapFlash = 1;
+  lastSnapState = onLine;
+  snapFlash *= 0.93;
+  const chaos = Math.pow(Math.abs(deviation), 1.3) * 2.2;
+
+  draw(t, sigma, deviation, chaos, onLine, nUse);
+  updateHud(sigma, onLine, nUse);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+function updateHud(sigma, onLine, nUse) {
+  if ($hud.style.opacity === '0' || $hud.style.display === 'none') return;
+  const nextT = nUse < ZEROS.length ? ZEROS[nUse].toFixed(2) : '—';
+  $hud.innerHTML =
+    `s = 1/2 + i·t&nbsp;&nbsp;&nbsp;Re(s) = <b>${sigma.toFixed(3)}</b><br>` +
+    (onLine
+      ? `<span style="color:#8fffc7">◆ 臨界線上 — ON THE LINE</span>`
+      : `<span id="sigma-warn">◇ 臨界線から ${Math.abs(sigma - 0.5).toFixed(3)} ずれています</span>`) +
+    `<br>Σ (n=1 → <b>${nUse}</b>) x^ρ/ρ &nbsp;&nbsp;次の零点 t = ${nextT}`;
+}
+
+function draw(t, sigma, deviation, chaos, onLine, nUse) {
+  ctx.fillStyle = '#03050a';
+  ctx.fillRect(0, 0, W, H);
+
+  const midX = W * 0.5;
+  const lineX = midX + deviation * W * 0.16;
+
+  // ---- faint background grid ----
+  ctx.strokeStyle = 'rgba(140,180,255,0.045)';
+  ctx.lineWidth = 1;
+  for (let gx = 0; gx < W; gx += 64) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, H * 0.62); ctx.stroke(); }
+
+  // ---- the critical line itself, scrolling field of zeros ----
+  const topY = H * 0.08, botY = H * 0.6;
+  const col = onLine ? '140,210,255' : '255,150,110';
+  const glow = 10 + snapFlash * 40;
+  ctx.save();
+  ctx.shadowColor = `rgba(${col},0.9)`;
+  ctx.shadowBlur = glow;
+  ctx.strokeStyle = `rgba(${col},${0.55 + snapFlash * 0.4})`;
+  ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(lineX, topY); ctx.lineTo(lineX, botY); ctx.stroke();
+  ctx.restore();
+
+  // true critical line marker (ghost reference) when deviated
+  if (!onLine) {
+    ctx.strokeStyle = 'rgba(160,200,255,0.18)';
+    ctx.setLineDash([2, 6]);
+    ctx.beginPath(); ctx.moveTo(midX, topY); ctx.lineTo(midX, botY); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // zeros marching down the line (looping), each a soft node
+  const span = botY - topY;
+  const scroll = (t * 14) % 40;
+  for (let i = 0; i < ZEROS.length; i++) {
+    const tn = ZEROS[i];
+    const y = topY + ((tn * 3.1 + scroll) % (span + 60)) - 20;
+    if (y < topY - 10 || y > botY + 10) continue;
+    const included = i < nUse;
+    const justAdded = i === justAddedIdx && (t - justAddedAt) < 1.0;
+    const flash = justAdded ? (1 - (t - justAddedAt) / 1.0) : 0;
+    const pulse = included ? 0.6 + 0.4 * Math.sin(t * 1.6 + i) : 0.22;
+    const r = (2.4 + pulse * 2.2) * (1 + flash * 1.8);
+    const nodeCol = included ? col : '110,120,140';
+    const grd = ctx.createRadialGradient(lineX, y, 0, lineX, y, r * 5);
+    grd.addColorStop(0, `rgba(${nodeCol},${(included ? 0.9 : 0.35) * pulse + flash * 0.6})`);
+    grd.addColorStop(1, `rgba(${nodeCol},0)`);
+    ctx.fillStyle = grd;
+    ctx.beginPath(); ctx.arc(lineX, y, r * 5, 0, 6.3); ctx.fill();
+    ctx.fillStyle = included ? `rgba(255,255,255,0.9)` : `rgba(180,185,200,0.45)`;
+    ctx.beginPath(); ctx.arc(lineX, y, r * 0.5, 0, 6.3); ctx.fill();
+    if (justAdded) {
+      ctx.strokeStyle = `rgba(255,227,166,${flash * 0.9})`;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(lineX, y, r * 5 * (1.3 + (1 - flash) * 1.5), 0, 6.3); ctx.stroke();
+    }
+  }
+
+  // label eyebrow
+  ctx.fillStyle = `rgba(${col},0.8)`;
+  ctx.font = '11px "SF Mono",Menlo,monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('Re(s) = ' + sigma.toFixed(3), lineX, topY - 14);
+  ctx.fillStyle = 'rgba(255,227,166,0.65)';
+  ctx.fillText(`N = ${nUse} / ${ZEROS.length}`, lineX, botY + 22);
+
+  // ---- reconstructed prime signal along the bottom ----
+  const axisY = H * 0.82;
+  const plotTop = H * 0.68, plotBot = axisY;
+  const plotL = W * 0.08, plotR = W * 0.92;
+  const logMin = Math.log(X_MIN), logMax = Math.log(X_MAX);
+
+  // axis line
+  ctx.strokeStyle = 'rgba(200,220,255,0.25)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(plotL, axisY); ctx.lineTo(plotR, axisY); ctx.stroke();
+
+  // prime ticks
+  ctx.font = '10px "Helvetica Neue",Arial,sans-serif';
+  for (const p of PRIMES) {
+    const nx = (Math.log(p) - logMin) / (logMax - logMin);
+    const x = plotL + nx * (plotR - plotL);
+    ctx.strokeStyle = 'rgba(255,227,166,0.5)';
+    ctx.beginPath(); ctx.moveTo(x, axisY); ctx.lineTo(x, axisY + 7); ctx.stroke();
+    if (p <= 47 || p % 10 === 1 || p === 97 || p === 149) {
+      ctx.fillStyle = 'rgba(255,227,166,0.55)';
+      ctx.textAlign = 'center';
+      ctx.fillText(p, x, axisY + 20);
+    }
+  }
+
+  // signal curve
+  const N = 400;
+  ctx.beginPath();
+  let maxAbs = 0.001;
+  const vals = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const nx = i / (N - 1);
+    const x = Math.exp(logMin + nx * (logMax - logMin));
+    const v = signal(x, sigma, chaos, nUse);
+    vals[i] = v; if (Math.abs(v) > maxAbs) maxAbs = Math.abs(v);
+  }
+  const scaleY = (plotBot - plotTop) * 0.46 / Math.max(maxAbs, 1.2);
+  for (let i = 0; i < N; i++) {
+    const nx = i / (N - 1);
+    const x = plotL + nx * (plotR - plotL);
+    const y = axisY - vals[i] * scaleY;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = `rgba(${col},0.85)`;
+  ctx.lineWidth = 1.8;
+  ctx.shadowColor = `rgba(${col},0.6)`;
+  ctx.shadowBlur = 8;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  // ---- highlight trace: the single zero term that was just added/removed ----
+  const sinceAdd = t - justAddedAt;
+  if (justAddedIdx >= 0 && justAddedIdx < ZW.length && sinceAdd < 1.2) {
+    const fade = 1 - sinceAdd / 1.2;
+    ctx.beginPath();
+    for (let i = 0; i < N; i++) {
+      const nx = i / (N - 1);
+      const x = plotL + nx * (plotR - plotL);
+      const xv = Math.exp(logMin + nx * (logMax - logMin));
+      const v = singleTerm(xv, sigma, justAddedIdx);
+      const y = axisY - v * scaleY;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = `rgba(255,227,166,${0.75 * fade})`;
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+  }
+
+  // caption
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(180,210,255,0.5)';
+  ctx.font = '11px "Hiragino Mincho ProN","Noto Serif JP",serif';
+  ctx.fillText('零点の波が重なり合い、素数の位置に山をつくる', W / 2, plotTop - 14);
+}
+
+})();
+</script>
+</body>
+</html>
